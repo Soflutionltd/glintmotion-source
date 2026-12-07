@@ -8,6 +8,7 @@ import {
   copyOver,
   copyRealTree,
   folderIn,
+  isOwnFile,
   makeFile,
   writeOver,
   writeProjectFile,
@@ -184,7 +185,7 @@ async function composed(
       effect.meta,
       params,
       join(folder, MATTE),
-      existsSync(cutoutAt(work, p)),
+      hasCutout(work, p),
       round(p.end - p.start),
       clip.height / clip.width,
     );
@@ -533,4 +534,4 @@ export async function captionBand(work: Work): Promise<[number, number] | null> 
   );
 }
 
-export const hasCutout = (work: Work, p: Placed): boolean => existsSync(cutoutAt(work, p));
+export const hasCutout = (work: Work, p: Placed): boolean => isOwnFile(cutoutAt(work, p));

@@ -1,9 +1,27 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, normalize } from "node:path";
 import { colorMatch, readColorProbe, writeColorProbe } from "./color-match.mjs";
 import { addEffectArgs, loadEffectsCatalog, searchEffects } from "./effects.mjs";
+import { addGoogleFont, DEFAULT_SUBSETS } from "./google-fonts.mjs";
+import { importKind, importLottie, prepareRemotionImport } from "./imports.mjs";
+import {
+  applyScene,
+  findLibraryItem,
+  installComponent,
+  libraryDetails,
+  loadLibrary,
+} from "./library.mjs";
 import { DELIVERY_PRESETS, probeMedia, runFfmpeg } from "./media.mjs";
+import { checkVariableValues, setVariables } from "./project-variables.mjs";
 import {
   cancelSimulatorTake,
   DEFAULT_FPS,
@@ -13,7 +31,8 @@ import {
   startSimulatorTake,
   stopSimulatorTake,
 } from "./takes.mjs";
-import { MAX_SERIES, SERIES_FILE } from "./templates.mjs";
+import { MAX_SERIES, readVariables, SERIES_FILE } from "./templates.mjs";
+import { importTimeline } from "./timeline-import.mjs";
 import {
   analyzeReference,
   readShots,
@@ -27,13 +46,17 @@ import {
 /** Engine commands an agent may run. Rendering has its own job tool; the rest open UIs, accounts or the network. */
 export const CLI_COMMANDS = [
   "add",
+  "audio",
   "beats",
   "catalog",
   "check",
   "clean",
   "compare",
   "compositions",
+  "diff",
   "doctor",
+  "figma",
+  "grade-compare",
   "history",
   "info",
   "inspect",
@@ -60,10 +83,16 @@ const MOTION_TWEENS = 120;
 const MAX_MOTION_TWEENS = 400;
 const FRAME_FETCH_PARALLEL = 3;
 const MEDIA_VIEWS = ["probe", "loudness", "waveform", "filmstrip"];
-const SESSION_ACTIONS = ["begin", "end", "undo", "changes", "list", "show"];
+const SESSION_ACTIONS = ["begin", "end", "undo", "changes", "list", "show", "set"];
+const EFFECT_SOURCES = ["library", "glintmotion", "hyperframes"];
 const SHARE_FOLDERS = ["renders", "snapshots"];
 const SIGNED_UPLOAD_PATH = "/storage/v1/object/upload/sign/";
-const UPLOAD_TYPES = { ".mp4": "video/mp4", ".mov": "video/quicktime", ".jpg": "image/jpeg", ".jpeg": "image/jpeg" };
+const UPLOAD_TYPES = {
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+};
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const IMPORT_DIR = "assets/generated";
 const IMPORT_TYPES = {
@@ -83,12 +112,22 @@ const GRADES_DIR = "assets/grades";
 const TAKE_ACTIONS = ["start", "stop", "cancel"];
 const REFERENCE_ACTIONS = ["analyze", "build", "snap"];
 const TAKE_FIT_PROPERTIES = {
-  video: { type: "string", description: "id of the <video> element in the scene that plays the take." },
-  composition: { type: "string", description: "Project-relative composition file. Default index.html." },
-  name: { type: "string", description: "File name for the take, e.g. 'switch'. Saved as <name>.mp4." },
+  video: {
+    type: "string",
+    description: "id of the <video> element in the scene that plays the take.",
+  },
+  composition: {
+    type: "string",
+    description: "Project-relative composition file. Default index.html.",
+  },
+  name: {
+    type: "string",
+    description: "File name for the take, e.g. 'switch'. Saved as <name>.mp4.",
+  },
   output: {
     type: "string",
-    description: "Project-relative .mp4 path, e.g. assets/rec/en/switch.mp4. Overrides name and the default folder.",
+    description:
+      "Project-relative .mp4 path, e.g. assets/rec/en/switch.mp4. Overrides name and the default folder.",
   },
   rewire: {
     type: "boolean",
@@ -96,12 +135,19 @@ const TAKE_FIT_PROPERTIES = {
     description:
       "false saves the file without touching the composition, for a variant (another language) fed through the video's variable at render time.",
   },
-  from: { type: "number", minimum: 0, default: 0, description: "Skip this many seconds at the start of the file." },
+  from: {
+    type: "number",
+    minimum: 0,
+    default: 0,
+    description: "Skip this many seconds at the start of the file.",
+  },
   fps: { type: "number", minimum: 1, maximum: 120, default: DEFAULT_FPS },
 };
 
 export const text = (value) => ({
-  content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
+  content: [
+    { type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) },
+  ],
 });
 export const failure = (message) => ({ content: [{ type: "text", text: message }], isError: true });
 const image = (buffer, mimeType) => ({ type: "image", data: buffer.toString("base64"), mimeType });
@@ -120,7 +166,10 @@ function parseJson(output) {
   try {
     return JSON.parse(trimmed);
   } catch {
-    const last = trimmed.split("\n").reverse().find((line) => line.startsWith("{"));
+    const last = trimmed
+      .split("\n")
+      .reverse()
+      .find((line) => line.startsWith("{"));
     try {
       return last ? JSON.parse(last) : null;
     } catch {
@@ -130,7 +179,9 @@ function parseJson(output) {
 }
 
 function frameRate(value) {
-  const [num, den] = String(value ?? "").split("/").map(Number);
+  const [num, den] = String(value ?? "")
+    .split("/")
+    .map(Number);
   return num && den ? Math.round((num / den) * 1000) / 1000 : null;
 }
 
@@ -187,14 +238,26 @@ export const AGENT_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Folder name: letters, digits, spaces, dashes, dots." },
+        name: {
+          type: "string",
+          description: "Folder name: letters, digits, spaces, dashes, dots.",
+        },
         resolution: {
           type: "string",
           enum: ["portrait", "post", "landscape", "square"],
           default: "portrait",
-          description: "portrait 1080×1920, post 1080×1350 (Instagram feed), landscape 1920×1080, square 1080×1080.",
+          description:
+            "portrait 1080×1920, post 1080×1350 (Instagram feed), landscape 1920×1080, square 1080×1080.",
         },
-        parent: { type: "string", description: "Absolute folder to create it in. Default ~/Movies/Glintmotion." },
+        parent: {
+          type: "string",
+          description: "Absolute folder to create it in. Default ~/Movies/Glintmotion.",
+        },
+        template: {
+          type: "string",
+          description:
+            "Start from a ready scene instead of a blank page: a name glintmotion_effects lists with kind 'scene'. It sets the resolution.",
+        },
         open: { type: "boolean", default: true },
       },
       required: ["name"],
@@ -206,16 +269,25 @@ export const AGENT_TOOLS = [
       "Group your edits into one undoable turn in the project's history, and see what the person changed.",
       "begin {label} before editing; end when done; undo reverts your whole last turn (or one `entry`);",
       "changes lists what was changed since your last turn (by the person or other agents);",
-      "list shows the newest entries; show {entry, diff} shows one entry's files.",
+      "list shows the newest entries; show {entry, diff} shows one entry's files;",
+      "set {variables} changes several of the project's variables together as one undoable entry: every value is",
+      "checked first, and one refused value leaves the project untouched. Without variables, set lists them.",
     ].join(" "),
     inputSchema: {
       type: "object",
       properties: {
         action: { type: "string", enum: SESSION_ACTIONS },
-        label: { type: "string", description: "For begin: what this turn does, e.g. 'Tighten intro timing'." },
+        label: {
+          type: "string",
+          description: "For begin: what this turn does, e.g. 'Tighten intro timing'.",
+        },
         agent: { type: "string", description: "Your name in the history. Default 'Agent'." },
         entry: { type: "string", description: "For undo/show: an entry id (or prefix) from list." },
         diff: { type: "boolean", description: "For show: include a text diff." },
+        variables: {
+          type: "object",
+          description: 'For set: values by variable id, e.g. {"payments": 24}.',
+        },
       },
       required: ["action"],
     },
@@ -231,7 +303,11 @@ export const AGENT_TOOLS = [
       type: "object",
       properties: {
         strict: { type: "boolean", description: "Also fail on warnings." },
-        at: { type: "array", items: { type: "number", minimum: 0 }, description: "Extra times to sample (s)." },
+        at: {
+          type: "array",
+          items: { type: "number", minimum: 0 },
+          description: "Extra times to sample (s).",
+        },
         fix: {
           type: "boolean",
           description:
@@ -239,7 +315,8 @@ export const AGENT_TOOLS = [
         },
         variables: {
           type: "object",
-          description: "Check with these variable values, e.g. one row of series.json, so a long headline is caught before export.",
+          description:
+            "Check with these variable values, e.g. one row of series.json, so a long headline is caught before export.",
         },
       },
     },
@@ -257,9 +334,22 @@ export const AGENT_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        from: { type: "number", minimum: 0, description: "Only tweens running after this time (s)." },
-        to: { type: "number", minimum: 0, description: "Only tweens starting before this time (s)." },
-        max_tweens: { type: "integer", minimum: 1, maximum: MAX_MOTION_TWEENS, default: MOTION_TWEENS },
+        from: {
+          type: "number",
+          minimum: 0,
+          description: "Only tweens running after this time (s).",
+        },
+        to: {
+          type: "number",
+          minimum: 0,
+          description: "Only tweens starting before this time (s).",
+        },
+        max_tweens: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_MOTION_TWEENS,
+          default: MOTION_TWEENS,
+        },
       },
     },
   },
@@ -281,7 +371,13 @@ export const AGENT_TOOLS = [
           description: "Exact times in seconds instead of evenly spaced ones.",
         },
         columns: { type: "integer", minimum: 1, maximum: 8, default: 4 },
-        width: { type: "integer", minimum: 120, maximum: 960, default: 360, description: "Tile width (px)." },
+        width: {
+          type: "integer",
+          minimum: 120,
+          maximum: 960,
+          default: 360,
+          description: "Tile width (px).",
+        },
       },
     },
   },
@@ -296,7 +392,10 @@ export const AGENT_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Project-relative path, or an absolute path on this Mac." },
+        path: {
+          type: "string",
+          description: "Project-relative path, or an absolute path on this Mac.",
+        },
         views: { type: "array", items: { type: "string", enum: MEDIA_VIEWS }, default: ["probe"] },
       },
       required: ["path"],
@@ -313,7 +412,10 @@ export const AGENT_TOOLS = [
       type: "object",
       properties: {
         url: { type: "string", description: "https URL of the file." },
-        name: { type: "string", description: "File name without extension, e.g. 'shot-03'. Default: from the URL." },
+        name: {
+          type: "string",
+          description: "File name without extension, e.g. 'shot-03'. Default: from the URL.",
+        },
       },
       required: ["url"],
     },
@@ -333,10 +435,25 @@ export const AGENT_TOOLS = [
       type: "object",
       properties: {
         source: { type: "string", description: "Project-relative path of the clip to correct." },
-        reference: { type: "string", description: "Project-relative path of the clip or image whose look to match." },
-        video: { type: "string", description: "id of the <video> or <img> that plays source. Omit to only write the LUT." },
-        composition: { type: "string", description: "Project-relative composition file. Default index.html." },
-        intensity: { type: "number", minimum: 0, maximum: 1, default: 1, description: "How much of the match to apply." },
+        reference: {
+          type: "string",
+          description: "Project-relative path of the clip or image whose look to match.",
+        },
+        video: {
+          type: "string",
+          description: "id of the <video> or <img> that plays source. Omit to only write the LUT.",
+        },
+        composition: {
+          type: "string",
+          description: "Project-relative composition file. Default index.html.",
+        },
+        intensity: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          default: 1,
+          description: "How much of the match to apply.",
+        },
       },
       required: ["source", "reference"],
     },
@@ -353,7 +470,10 @@ export const AGENT_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        source: { type: "string", description: "Project-relative path, or an absolute path on this Mac." },
+        source: {
+          type: "string",
+          description: "Project-relative path, or an absolute path on this Mac.",
+        },
         ...TAKE_FIT_PROPERTIES,
       },
       required: ["source", "video"],
@@ -374,18 +494,26 @@ export const AGENT_TOOLS = [
       type: "object",
       properties: {
         action: { type: "string", enum: TAKE_ACTIONS },
-        udid: { type: "string", description: "For start: the simulator to film. Default: the only booted one." },
-        locale: { type: "string", description: "For start: the language to film in, e.g. en-US or fr_FR." },
+        udid: {
+          type: "string",
+          description: "For start: the simulator to film. Default: the only booted one.",
+        },
+        locale: {
+          type: "string",
+          description: "For start: the language to film in, e.g. en-US or fr_FR.",
+        },
         app: {
           type: "string",
-          description: "For start: bundle id relaunched before recording (in `locale` when given), e.g. com.example.app.",
+          description:
+            "For start: bundle id relaunched before recording (in `locale` when given), e.g. com.example.app.",
         },
         settle: {
           type: "number",
           minimum: 0,
           maximum: 30,
           default: 3,
-          description: "For start with app: seconds the relaunched app gets before recording starts.",
+          description:
+            "For start with app: seconds the relaunched app gets before recording starts.",
         },
         ...TAKE_FIT_PROPERTIES,
       },
@@ -398,7 +526,7 @@ export const AGENT_TOOLS = [
       "Remake the structure of a reference edit (an ad or a viral video on this Mac) with your own footage.",
       "analyze: its cuts, shot lengths, motion and colour of each shot, the music's bpm and beats, and an image",
       "of every shot (or 24 spread across it) so you can see what each one shows.",
-      "build: the same, then a new project cut exactly like the reference: one <video id=\"shot-NN\"> per shot",
+      'build: the same, then a new project cut exactly like the reference: one <video id="shot-NN"> per shot',
       "on one track, each holding a solid-colour placeholder, and reference/analysis.json. Only these numbers",
       "and the shot image are kept, never the reference's footage or sound.",
       "snap: in the open project, move each cut onto the nearest beat of its music track (call inside a",
@@ -409,7 +537,10 @@ export const AGENT_TOOLS = [
       type: "object",
       properties: {
         action: { type: "string", enum: REFERENCE_ACTIONS },
-        source: { type: "string", description: "For analyze and build: absolute path of the reference video." },
+        source: {
+          type: "string",
+          description: "For analyze and build: absolute path of the reference video.",
+        },
         sensitivity: {
           type: "string",
           enum: ["low", "normal", "high"],
@@ -420,15 +551,20 @@ export const AGENT_TOOLS = [
         resolution: {
           type: "string",
           enum: Object.keys(RESOLUTION_SIZES),
-          description: "For build: the format of the new project. Default: the closest to the reference.",
+          description:
+            "For build: the format of the new project. Default: the closest to the reference.",
         },
         duration: {
           type: "number",
           minimum: 1,
           maximum: 600,
-          description: "For build: total length in seconds; every cut is scaled in proportion. Default: the reference's.",
+          description:
+            "For build: total length in seconds; every cut is scaled in proportion. Default: the reference's.",
         },
-        parent: { type: "string", description: "For build: absolute folder to create it in. Default ~/Movies/Glintmotion." },
+        parent: {
+          type: "string",
+          description: "For build: absolute folder to create it in. Default ~/Movies/Glintmotion.",
+        },
         open: { type: "boolean", default: true, description: "For build." },
         tolerance: {
           type: "number",
@@ -452,9 +588,18 @@ export const AGENT_TOOLS = [
       type: "object",
       properties: {
         prompt: { type: "string", description: "Style, mood, tempo, instruments." },
-        seconds: { type: "number", minimum: 3, maximum: 600, description: "Usually the video's duration." },
+        seconds: {
+          type: "number",
+          minimum: 3,
+          maximum: 600,
+          description: "Usually the video's duration.",
+        },
         start: { type: "number", minimum: 0, default: 0 },
-        track: { type: "integer", minimum: 0, description: "Default: a new track below the others." },
+        track: {
+          type: "integer",
+          minimum: 0,
+          description: "Default: a new track below the others.",
+        },
         place: { type: "boolean", default: true, description: "false = only save the file." },
       },
       required: ["prompt", "seconds"],
@@ -479,7 +624,10 @@ export const AGENT_TOOLS = [
           type: "string",
           enum: ["landscape", "portrait", "square", "landscape-4k", "portrait-4k", "square-4k"],
         },
-        composition: { type: "string", description: "Project-relative composition file. Default index.html." },
+        composition: {
+          type: "string",
+          description: "Project-relative composition file. Default index.html.",
+        },
         from: { type: "number", minimum: 0, description: "Start time in seconds." },
         to: { type: "number", minimum: 0, description: "End time in seconds." },
         variables: { type: "object", description: "Variable values for this render." },
@@ -519,7 +667,10 @@ export const AGENT_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        render: { type: "string", description: "A file in the project's renders/ folder (name or path)." },
+        render: {
+          type: "string",
+          description: "A file in the project's renders/ folder (name or path).",
+        },
         preset: { type: "string", enum: Object.keys(DELIVERY_PRESETS) },
         color: { type: "string", pattern: "^#[0-9a-fA-F]{6}$", default: "#000000" },
       },
@@ -537,7 +688,10 @@ export const AGENT_TOOLS = [
       type: "object",
       properties: {
         file: { type: "string", description: "A file name or path inside renders/ or snapshots/." },
-        upload_url: { type: "string", description: "https URL containing /storage/v1/object/upload/sign/." },
+        upload_url: {
+          type: "string",
+          description: "https URL containing /storage/v1/object/upload/sign/.",
+        },
       },
       required: ["file", "upload_url"],
     },
@@ -561,7 +715,10 @@ export const AGENT_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        template: { type: "string", description: "A template's path or folder name from glintmotion_list_templates." },
+        template: {
+          type: "string",
+          description: "A template's path or folder name from glintmotion_list_templates.",
+        },
         rows: {
           type: "array",
           minItems: 1,
@@ -609,9 +766,22 @@ export const AGENT_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        args: { type: "array", items: { type: "string" }, minItems: 1, description: "e.g. ['timeline','--json']" },
-        dir: { type: "string", description: "Absolute folder to run in. Default: the open project." },
-        timeout_seconds: { type: "number", minimum: 1, maximum: CLI_MAX_TIMEOUT_S, default: CLI_TIMEOUT_S },
+        args: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          description: "e.g. ['timeline','--json']",
+        },
+        dir: {
+          type: "string",
+          description: "Absolute folder to run in. Default: the open project.",
+        },
+        timeout_seconds: {
+          type: "number",
+          minimum: 1,
+          maximum: CLI_MAX_TIMEOUT_S,
+          default: CLI_TIMEOUT_S,
+        },
       },
       required: ["args"],
     },
@@ -619,15 +789,26 @@ export const AGENT_TOOLS = [
   {
     name: "glintmotion_effects",
     description: [
-      "Search the Glintmotion Effects catalog: each item's name, title, description (with how to use it),",
-      "tags, license and author. Every word of the query must match. Without query nor tag it lists the first",
-      "items and the total. The catalog is cached for a day and still answers offline.",
+      "Search every ready-made effect, transition, character, title, chart, map and scene in one place: the app's own",
+      "library (offline), the Glintmotion Effects catalog and the engine's catalog (about 450 blocks and components).",
+      "Search in English; every word of the query must match. Without query nor tag it lists the first items and the",
+      "total per source. 'element-effects' puts 66 effects and colour grades on any element.",
+      "With `name`, returns everything about one item of the app's library: how to use it and every setting.",
     ].join(" "),
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "e.g. 'cube', 'page curl', 'glitch'." },
+        name: { type: "string", description: "One library item, e.g. element-effects." },
+        query: {
+          type: "string",
+          description: "e.g. 'cube', 'page curl', 'glitch', 'character walk', 'bar chart'.",
+        },
         tag: { type: "string", description: "e.g. 'transition', '3d', 'wipe'." },
+        source: {
+          type: "string",
+          enum: EFFECT_SOURCES,
+          description: "Only this source. Default: all.",
+        },
         limit: { type: "integer", minimum: 1, maximum: 200, default: 40 },
       },
     },
@@ -635,16 +816,101 @@ export const AGENT_TOOLS = [
   {
     name: "glintmotion_add_effect",
     description: [
-      "Install an effect from the Glintmotion Effects catalog into the open project (or `dir`), with the items",
-      "it depends on. Returns the files written. The project's hyperframes.json keeps its own catalog.",
+      "Install an item found by glintmotion_effects into the open project (or `dir`), with the items it depends on.",
+      "Returns the files written and, for the app's library, the script tags to add and an example.",
+      "The project's hyperframes.json keeps its own catalog.",
     ].join(" "),
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "An item name from glintmotion_effects, e.g. gl-cube." },
+        name: {
+          type: "string",
+          description: "An item name from glintmotion_effects, e.g. gl-cube.",
+        },
+        source: {
+          type: "string",
+          enum: EFFECT_SOURCES,
+          description: "Where it comes from, when two sources use the name.",
+        },
         dir: { type: "string", description: "Absolute project folder. Default: the open project." },
       },
       required: ["name"],
+    },
+  },
+  {
+    name: "glintmotion_import",
+    description: [
+      "Bring in work made elsewhere, by what `source` is:",
+      "an editor's timeline (.otio from DaVinci Resolve, Premiere, Final Cut or Avid, or a hyperframes-timeline/1 JSON)",
+      "becomes a new editable project with its clips, trims, speeds and crossfades;",
+      "a Lottie .json becomes a timed scene of the open project; a Remotion project folder becomes a new project of the",
+      "right size and length with its assets, plus what to translate (the remotion-to-hyperframes skill does it).",
+      "The result lists all that was left out or approximated. For Figma, use glintmotion_cli ['figma', …].",
+    ].join(" "),
+    inputSchema: {
+      type: "object",
+      properties: {
+        source: { type: "string", description: "Absolute path of the file or folder." },
+        name: {
+          type: "string",
+          description: "Name of the new project. Default: the source's name.",
+        },
+        parent: {
+          type: "string",
+          description: "Absolute folder for the new project. Default ~/Movies/Glintmotion.",
+        },
+        composition: {
+          type: "string",
+          description: "Remotion: the id of the composition. Default: the first.",
+        },
+        at: {
+          type: "number",
+          minimum: 0,
+          default: 0,
+          description: "Lottie: when it starts, in seconds.",
+        },
+        duration: {
+          type: "number",
+          exclusiveMinimum: 0,
+          description: "Lottie: how long it shows. Default: its own length.",
+        },
+        loop: {
+          type: "boolean",
+          default: false,
+          description: "Lottie: start again until the end.",
+        },
+        open: { type: "boolean", default: true },
+      },
+      required: ["source"],
+    },
+  },
+  {
+    name: "glintmotion_add_font",
+    description: [
+      "Download a Google Fonts family into the open project's assets/fonts, so that the studio and the exports draw it",
+      "offline. Returns the stylesheet link to add to the composition's <head> and the font-family to use.",
+    ].join(" "),
+    inputSchema: {
+      type: "object",
+      properties: {
+        family: {
+          type: "string",
+          description: "The exact name on fonts.google.com, e.g. Cormorant Garamond.",
+        },
+        weights: {
+          type: "array",
+          items: { type: "integer", minimum: 1, maximum: 1000 },
+          default: [400, 700],
+        },
+        italic: { type: "boolean", default: false },
+        subsets: {
+          type: "array",
+          items: { type: "string" },
+          default: DEFAULT_SUBSETS,
+          description: "e.g. cyrillic, greek, vietnamese.",
+        },
+      },
+      required: ["family"],
     },
   },
 ];
@@ -666,7 +932,11 @@ export const MCP_INSTRUCTIONS = [
   "Generated footage (Higgsfield or another generator's MCP): generate, glintmotion_import_media with the result URL, then glintmotion_fit_video into the scene, and glintmotion_color_match it to the shots around it.",
   "Remake a reference edit: glintmotion_reference analyze (look at the shot image), build, glintmotion_generate_music at the reference's bpm for the whole duration, glintmotion_reference snap inside a session, then fill each shot-NN with app footage (glintmotion_fit_video or glintmotion_simulator_take, video and name = the shot id), then check and a contact sheet.",
   "App footage: glintmotion_simulator_take start, drive the simulator, then stop with the scene's `video` id; glintmotion_fit_video does the same for a file already recorded. Another language: start with locale and app, stop with output and rewire false.",
-  "Effects: glintmotion_effects searches the Glintmotion Effects catalog (shader transitions such as gl-cube, gl-wind…), glintmotion_add_effect installs one; a transition then loads vendor/glintmotion/hyper-shader.js in place of the HyperShader CDN script, plus its own file. The HyperFrames catalog stays on glintmotion_cli catalog/add.",
+  "Effects: glintmotion_effects searches everything ready-made (the app's library, the Glintmotion shader transitions such as gl-cube, the engine's 450 blocks and components), glintmotion_add_effect installs one. Look there before building a named visual by hand. A gl- transition loads lib/glintmotion/hyper-shader.js in place of the HyperShader CDN script, plus its own file.",
+  "Any element takes effects and colour grades: install element-effects, then set data-glint-effects on it. Footage also has the engine's grades: glintmotion_cli ['media-treatment', '--help'].",
+  "Ready scenes: glintmotion_create_project with a template, then glintmotion_session set with the new values. The same 'set' changes a picture, amounts and texts of any project together, in one undoable step.",
+  "Fonts and sounds: glintmotion_add_font for any Google font; glintmotion_cli ['media-use', 'resolve', '--type', 'sfx', '--intent', 'soft whoosh', '--project', '.'] for a sound effect.",
+  "Work from elsewhere: glintmotion_import takes an OTIO timeline, a Lottie file or a Remotion project; glintmotion_cli ['figma', …] takes Figma.",
   "Other engine commands (timeline, keyframes, beats, transcribe, tts, catalog, add…) go through glintmotion_cli.",
 ].join("\n");
 
@@ -736,7 +1006,11 @@ export function createAgentTools(app) {
   }
 
   async function cli({ args, dir, timeout_seconds }) {
-    if (!Array.isArray(args) || args.length === 0 || !args.every((arg) => typeof arg === "string")) {
+    if (
+      !Array.isArray(args) ||
+      args.length === 0 ||
+      !args.every((arg) => typeof arg === "string")
+    ) {
       return failure("args must be a non-empty array of strings, e.g. ['timeline','--json'].");
     }
     if (!CLI_COMMANDS.includes(args[0])) {
@@ -756,25 +1030,134 @@ export function createAgentTools(app) {
     return run.code === 0 ? reply : { ...reply, isError: true };
   }
 
-  async function effects({ query, tag, limit }) {
-    const catalog = await loadEffectsCatalog({ cacheFile: app.effectsCacheFile, fetchImpl: app.fetch });
-    const found = searchEffects(catalog.items, { query, tag, limit: clampNumber(limit, 1, 200, 40) });
-    return text({
-      source: catalog.source,
-      ...(catalog.warning && { warning: catalog.warning }),
-      ...found,
-    });
+  async function probeFacts(file) {
+    const { streams } = summarizeProbe(basename(file), await probeMedia(file));
+    const video = streams.find((stream) => stream.type === "video");
+    return {
+      hasAudio: streams.some((stream) => stream.type === "audio"),
+      width: video?.width,
+      height: video?.height,
+    };
   }
 
-  async function addEffect({ name, dir }) {
-    const run = await runCaptured(addEffectArgs(name), folder(dir), CLI_TIMEOUT_S);
+  let engineCatalog = null;
+  /** The engine's own catalog, asked once while the app runs. */
+  async function loadEngineCatalog() {
+    if (engineCatalog) return engineCatalog;
+    const run = await runCaptured(["catalog", "--json"], tmpdir(), CLI_TIMEOUT_S);
+    const items = parseJson(run.stdout);
+    if (run.code !== 0 || !Array.isArray(items))
+      throw new Error(`The engine's catalog did not answer. ${tail(run.stderr, 400)}`);
+    engineCatalog = items.map(({ preview: _preview, ...item }) => item);
+    return engineCatalog;
+  }
+
+  const EFFECT_LOADERS = {
+    library: async () => ({ items: loadLibrary() }),
+    glintmotion: () =>
+      loadEffectsCatalog({ cacheFile: app.effectsCacheFile, fetchImpl: app.fetch }),
+    hyperframes: async () => ({ items: await loadEngineCatalog() }),
+  };
+
+  /** Every requested source, the ones that do not answer being reported rather than hidden. */
+  async function loadEffects(sources) {
+    const loaded = await Promise.allSettled(sources.map((source) => EFFECT_LOADERS[source]()));
+    const items = [];
+    const warnings = [];
+    loaded.forEach((outcome, index) => {
+      const source = sources[index];
+      if (outcome.status === "rejected") {
+        warnings.push(`${source}: ${outcome.reason.message}`);
+        return;
+      }
+      if (outcome.value.warning)
+        warnings.push(`${source}: offline copy used, ${outcome.value.warning}`);
+      for (const item of outcome.value.items) items.push({ ...item, source });
+    });
+    return { items, warnings };
+  }
+
+  async function effects({ name, query, tag, source, limit }) {
+    if (name !== undefined) {
+      const item = findLibraryItem(name);
+      return item
+        ? text({ ...item, ...libraryDetails(item) })
+        : failure(`${name} is not in the app's library. Search it with query.`);
+    }
+    const { items, warnings } = await loadEffects(source ? [source] : EFFECT_SOURCES);
+    if (items.length === 0 && warnings.length) return failure(warnings.join(" "));
+    const found = searchEffects(items, { query, tag, limit: clampNumber(limit, 1, 200, 40) });
+    const available = {};
+    for (const item of items) available[item.source] = (available[item.source] ?? 0) + 1;
+    return text({ available, ...(warnings.length && { warnings }), ...found });
+  }
+
+  async function addEffect({ name, source, dir }) {
+    const target = folder(dir);
+    const origin = source ?? (await sourceOf(name));
+    if (origin === "library") return text(installComponent(name, target));
+    const run = await runCaptured(addEffectArgs(name, origin), target, CLI_TIMEOUT_S);
     const json = parseJson(run.stdout);
     const reply = text({
       exitCode: run.code,
+      source: origin,
       ...(json ? { json } : { stdout: tail(run.stdout, OUTPUT_TAIL) }),
       ...(run.stderr.trim() && { stderr: tail(run.stderr, 4000) }),
     });
     return run.code === 0 ? reply : { ...reply, isError: true };
+  }
+
+  async function sourceOf(name) {
+    if (findLibraryItem(name)) return "library";
+    const { items } = await loadEffects(["glintmotion"]);
+    return items.some((item) => item.name === name) ? "glintmotion" : "hyperframes";
+  }
+
+  async function importWork({ source, name, parent, composition, at, duration, loop, open }) {
+    const path = String(source ?? "");
+    if (!isAbsolute(path) || !existsSync(path))
+      return failure("source must be the absolute path of an existing file or folder.");
+    const kind = importKind(path);
+    if (!kind)
+      return failure(
+        "This is neither an OTIO timeline, a Lottie animation nor a Remotion project.",
+      );
+    if (kind === "lottie") {
+      return text({
+        kind,
+        ...importLottie({ file: path, projectDir: app.projectDir(), at, duration, loop }),
+      });
+    }
+    const folderOf = parent === undefined ? app.defaultParent : String(parent);
+    if (!isAbsolute(folderOf)) return failure("parent must be an absolute path.");
+    const title = String(name ?? basename(path, extname(path))).trim();
+    const dir = await app.createProject({ name: title, parent: folderOf, resolution: "landscape" });
+    let imported;
+    try {
+      imported =
+        kind === "timeline"
+          ? await importTimeline({ file: path, projectDir: dir, probe: probeFacts })
+          : prepareRemotionImport({ dir: path, projectDir: dir, composition });
+    } catch (error) {
+      // This folder was made a moment ago for this import alone.
+      rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+    if (open !== false) await app.openProject(dir);
+    return text({ kind, project: dir, ...imported });
+  }
+
+  async function addFont({ family, weights, italic, subsets }) {
+    return text(
+      await addGoogleFont({
+        family,
+        weights,
+        italic,
+        subsets,
+        projectDir: app.projectDir(),
+        fetchImpl: app.fetch,
+      }),
+    );
   }
 
   async function check({ strict, at, fix, variables }) {
@@ -788,10 +1171,12 @@ export function createAgentTools(app) {
       }
       args.push("--variables", JSON.stringify(variables));
     }
-    if (Array.isArray(at) && at.length) args.push("--at", at.map(Number).filter(Number.isFinite).join(","));
+    if (Array.isArray(at) && at.length)
+      args.push("--at", at.map(Number).filter(Number.isFinite).join(","));
     const run = await runCaptured(args, dir, 300);
     const report = parseJson(run.stdout);
-    if (!report) return failure(`check produced no report (code ${run.code}). ${tail(run.stderr, 1500)}`);
+    if (!report)
+      return failure(`check produced no report (code ${run.code}). ${tail(run.stderr, 1500)}`);
     return text(report);
   }
 
@@ -812,7 +1197,8 @@ export function createAgentTools(app) {
           const url = new URL(base);
           url.searchParams.set("t", time.toFixed(3));
           const response = await fetch(url);
-          if (!response.ok) throw new Error(`The frame at ${time} s failed to render (${response.status}).`);
+          if (!response.ok)
+            throw new Error(`The frame at ${time} s failed to render (${response.status}).`);
           const file = join(work, `f_${String(index + offset).padStart(3, "0")}.png`);
           writeFileSync(file, Buffer.from(await response.arrayBuffer()));
         }),
@@ -823,13 +1209,17 @@ export function createAgentTools(app) {
   function sheetTimes({ times, count }) {
     if (Array.isArray(times) && times.length) {
       const picked = times.map(Number).filter((time) => Number.isFinite(time) && time >= 0);
-      if (picked.length !== times.length) throw new Error("times must be non-negative numbers of seconds.");
+      if (picked.length !== times.length)
+        throw new Error("times must be non-negative numbers of seconds.");
       return picked.slice(0, MAX_SHEET_FRAMES);
     }
     const duration = app.projectInfo()?.duration;
     if (!duration) throw new Error("The project has no data-duration; pass `times` explicitly.");
     const frames = Math.round(clampNumber(count, 1, MAX_SHEET_FRAMES, 8));
-    return Array.from({ length: frames }, (_, i) => Math.round(((i + 0.5) * duration * 1000) / frames) / 1000);
+    return Array.from(
+      { length: frames },
+      (_, i) => Math.round(((i + 0.5) * duration * 1000) / frames) / 1000,
+    );
   }
 
   async function contactSheet(input) {
@@ -837,7 +1227,11 @@ export function createAgentTools(app) {
     const times = sheetTimes(input);
     const frame = await app.studioCall("studio_frame", {});
     if (!frame?.ok) {
-      return failure(frame?.reason ? `The studio could not capture a frame: ${frame.reason}` : "The studio is still loading.");
+      return failure(
+        frame?.reason
+          ? `The studio could not capture a frame: ${frame.reason}`
+          : "The studio is still loading.",
+      );
     }
     const base = new URL(frame.url, app.studioUrl() ?? undefined);
     const columns = Math.round(clampNumber(input.columns, 1, 8, Math.min(4, times.length)));
@@ -862,7 +1256,8 @@ export function createAgentTools(app) {
         "3",
         output,
       ]);
-      if (code !== 0) return failure(`The contact sheet could not be assembled. ${tail(stderr, 600)}`);
+      if (code !== 0)
+        return failure(`The contact sheet could not be assembled. ${tail(stderr, 600)}`);
       return {
         content: [
           { type: "text", text: JSON.stringify({ output, columns, rows, times }) },
@@ -889,7 +1284,8 @@ export function createAgentTools(app) {
   async function inspectMedia({ path, views }) {
     const wanted = Array.isArray(views) && views.length ? views : ["probe"];
     const unknown = wanted.filter((view) => !MEDIA_VIEWS.includes(view));
-    if (unknown.length) return failure(`Unknown view ${unknown.join(", ")}. Use ${MEDIA_VIEWS.join(", ")}.`);
+    if (unknown.length)
+      return failure(`Unknown view ${unknown.join(", ")}. Use ${MEDIA_VIEWS.join(", ")}.`);
     const file = mediaFile(path);
     const summary = summarizeProbe(path, await probeMedia(file));
     const hasAudio = summary.streams.some((stream) => stream.type === "audio");
@@ -899,7 +1295,18 @@ export function createAgentTools(app) {
     if (wanted.includes("loudness")) {
       if (!hasAudio) notes.push("loudness: no audio stream");
       else {
-        const run = await runFfmpeg(["-nostats", "-i", file, "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"]);
+        const run = await runFfmpeg([
+          "-nostats",
+          "-i",
+          file,
+          "-map",
+          "0:a:0",
+          "-af",
+          "ebur128=peak=true:framelog=quiet",
+          "-f",
+          "null",
+          "-",
+        ]);
         summary.loudness = loudnessOf(run.stderr);
       }
     }
@@ -908,7 +1315,15 @@ export function createAgentTools(app) {
       else {
         images.push(
           await mediaImage(
-            ["-y", "-i", file, "-filter_complex", "[0:a:0]aformat=channel_layouts=mono,showwavespic=s=1200x240:colors=0x2dd4bf", "-frames:v", "1"],
+            [
+              "-y",
+              "-i",
+              file,
+              "-filter_complex",
+              "[0:a:0]aformat=channel_layouts=mono,showwavespic=s=1200x240:colors=0x2dd4bf",
+              "-frames:v",
+              "1",
+            ],
             "png",
           ),
         );
@@ -920,7 +1335,17 @@ export function createAgentTools(app) {
       else {
         images.push(
           await mediaImage(
-            ["-y", "-i", file, "-vf", `fps=${8 / duration},scale=240:-2,tile=8x1:padding=4:color=0x101010`, "-frames:v", "1", "-q:v", "4"],
+            [
+              "-y",
+              "-i",
+              file,
+              "-vf",
+              `fps=${8 / duration},scale=240:-2,tile=8x1:padding=4:color=0x101010`,
+              "-frames:v",
+              "1",
+              "-q:v",
+              "4",
+            ],
             "jpg",
           ),
         );
@@ -932,7 +1357,8 @@ export function createAgentTools(app) {
 
   function sessionArgs({ action, label, agent, entry, diff }, dir) {
     const who = String(agent ?? "Agent").trim() || "Agent";
-    if (!/^[\p{L}\p{N}][\p{L}\p{N} _.-]{0,39}$/u.test(who)) throw new Error("agent: letters, digits, spaces, up to 40.");
+    if (!/^[\p{L}\p{N}][\p{L}\p{N} _.-]{0,39}$/u.test(who))
+      throw new Error("agent: letters, digits, spaces, up to 40.");
     const common = ["--dir", dir, "--json"];
     switch (action) {
       case "begin":
@@ -954,11 +1380,52 @@ export function createAgentTools(app) {
     }
   }
 
+  /** Projects whose turn was opened with `begin`: starting another would close it. */
+  const openTurns = new Set();
+
+  /** Changes variables as one history entry, inside the open turn when there is one. */
+  async function setProjectVariables({ variables, label, agent }, dir) {
+    if (variables === undefined) return text({ variables: readVariables(dir) });
+    // Checked before the history is touched: a refusal leaves no trace.
+    const problems = checkVariableValues(dir, variables);
+    if (problems.length) return failure(`Nothing was changed. ${problems.join("; ")}.`);
+    if (openTurns.has(dir))
+      return text({ ...setVariables(dir, variables), history: "part of the open turn" });
+    const turn = label ?? `Set ${Object.keys(variables).join(", ")}`;
+    const begun = await runCaptured(
+      sessionArgs({ action: "begin", label: turn, agent }, dir),
+      dir,
+      60,
+    );
+    if (begun.code !== 0)
+      return failure(
+        `Nothing was changed: the history could not start an entry. ${tail(begun.stderr || begun.stdout, 500)}`,
+      );
+    let result;
+    let ended;
+    try {
+      result = setVariables(dir, variables);
+    } finally {
+      ended = await runCaptured(sessionArgs({ action: "end" }, dir), dir, 60);
+    }
+    const history = parseJson(ended.stdout) ?? tail(ended.stderr, 500);
+    return ended.code === 0
+      ? text({ ...result, history })
+      : { ...text({ ...result, historyFailed: history }), isError: true };
+  }
+
   async function session(input) {
     const dir = app.projectDir();
+    if (input.action === "set") return setProjectVariables(input, dir);
     const run = await runCaptured(sessionArgs(input, dir), dir, 60);
     const json = parseJson(run.stdout);
-    if (!json) return failure(tail(run.stderr.trim() || run.stdout.trim() || `history exited with ${run.code}`, 2000));
+    if (run.code === 0 && input.action === "begin") openTurns.add(dir);
+    // Undo closes the caller's own turn before it goes back.
+    if (run.code === 0 && ["end", "undo"].includes(input.action)) openTurns.delete(dir);
+    if (!json)
+      return failure(
+        tail(run.stderr.trim() || run.stdout.trim() || `history exited with ${run.code}`, 2000),
+      );
     return run.code === 0 ? text(json) : { ...text(json), isError: true };
   }
 
@@ -985,7 +1452,12 @@ export function createAgentTools(app) {
       case "start":
         return text({
           recording: true,
-          ...(await startSimulatorTake({ udid: input.udid, locale: input.locale, app: input.app, settle: input.settle })),
+          ...(await startSimulatorTake({
+            udid: input.udid,
+            locale: input.locale,
+            app: input.app,
+            settle: input.settle,
+          })),
           next: "Drive the simulator now, then call glintmotion_simulator_take with action 'stop'.",
         });
       case "stop": {
@@ -993,7 +1465,11 @@ export function createAgentTools(app) {
         const take = await stopSimulatorTake();
         try {
           const saved = input.video
-            ? await fitVideoIntoScene({ ...options, source: take.file, fallbackName: `take-${stamp()}` })
+            ? await fitVideoIntoScene({
+                ...options,
+                source: take.file,
+                fallbackName: `take-${stamp()}`,
+              })
             : await saveTake({ ...options, source: take.file, seconds: take.seconds });
           return text({
             ...saved,
@@ -1017,18 +1493,30 @@ export function createAgentTools(app) {
 
   function referenceFile(source) {
     const value = String(source ?? "");
-    if (!isAbsolute(value)) throw new Error("source must be the absolute path of the reference video.");
+    if (!isAbsolute(value))
+      throw new Error("source must be the absolute path of the reference video.");
     if (!existsSync(value) || !statSync(value).isFile()) throw new Error(`No file at ${value}.`);
     return value;
   }
 
   function shotList(shots) {
-    return shots.map(({ id, start, duration, motion, color }) => ({ id, start, duration, motion, color }));
+    return shots.map(({ id, start, duration, motion, color }) => ({
+      id,
+      start,
+      duration,
+      motion,
+      color,
+    }));
   }
 
   async function referenceAnalysis({ source, sensitivity }, work) {
     const sheet = join(work, "shots.jpg");
-    const analysis = await analyzeReference({ file: referenceFile(source), sheet, sensitivity: sensitivity ?? "normal", runBeats });
+    const analysis = await analyzeReference({
+      file: referenceFile(source),
+      sheet,
+      sensitivity: sensitivity ?? "normal",
+      runBeats,
+    });
     return { analysis, sheet };
   }
 
@@ -1041,17 +1529,32 @@ export function createAgentTools(app) {
     try {
       const { analysis, sheet } = await referenceAnalysis(input, work);
       if (input.action === "analyze") {
-        return { content: [{ type: "text", text: JSON.stringify(analysis, null, 2) }, image(readFileSync(sheet), "image/jpeg")] };
+        return {
+          content: [
+            { type: "text", text: JSON.stringify(analysis, null, 2) },
+            image(readFileSync(sheet), "image/jpeg"),
+          ],
+        };
       }
 
       const resolution = input.resolution ?? analysis.resolution;
-      if (!RESOLUTION_SIZES[resolution]) return failure(`resolution is one of ${Object.keys(RESOLUTION_SIZES).join(", ")}.`);
-      const duration = input.duration === undefined ? undefined : clampNumber(input.duration, 1, 600, analysis.durationSeconds);
+      if (!RESOLUTION_SIZES[resolution])
+        return failure(`resolution is one of ${Object.keys(RESOLUTION_SIZES).join(", ")}.`);
+      const duration =
+        input.duration === undefined
+          ? undefined
+          : clampNumber(input.duration, 1, 600, analysis.durationSeconds);
       const parent = input.parent === undefined ? app.defaultParent : String(input.parent);
       if (!isAbsolute(parent)) return failure("parent must be an absolute path.");
       if (!String(input.name ?? "").trim()) return failure("build needs a project name.");
       const dir = await app.createProject({ name: input.name, parent, resolution });
-      const built = await writeReferenceProject({ dir, analysis, resolution, duration, title: String(input.name) });
+      const built = await writeReferenceProject({
+        dir,
+        analysis,
+        resolution,
+        duration,
+        title: String(input.name),
+      });
       writeFileSync(join(dir, REFERENCE_DIR, "shots.jpg"), readFileSync(sheet));
       if (input.open !== false) await app.openProject(dir);
       return {
@@ -1091,14 +1594,19 @@ export function createAgentTools(app) {
     const composition = join(dir, "index.html");
     const html = readFileSync(composition, "utf-8");
     const shots = readShots(html);
-    if (shots.length < 2) return failure('The open project has no shot-NN videos. Make one with glintmotion_reference build.');
+    if (shots.length < 2)
+      return failure(
+        "The open project has no shot-NN videos. Make one with glintmotion_reference build.",
+      );
     const run = await runBeats(dir);
     const report = parseJson(run.stdout);
     if (run.code !== 0 || typeof report?.file !== "string") {
       return failure(`No beats to snap to: ${tail(run.stderr.trim() || run.stdout.trim(), 800)}`);
     }
     const beatFile = join(dir, normalize(report.file));
-    const beats = (JSON.parse(readFileSync(beatFile, "utf-8")).beats ?? []).map((beat) => beat.time).filter(Number.isFinite);
+    const beats = (JSON.parse(readFileSync(beatFile, "utf-8")).beats ?? [])
+      .map((beat) => beat.time)
+      .filter(Number.isFinite);
     const snapped = snapCuts(shots, beats, clampNumber(tolerance, 0.01, 0.5, 0.15));
     if (snapped.moved.length) writeFileSync(composition, retimeShots(html, snapped.shots));
     return text({
@@ -1132,12 +1640,33 @@ export function createAgentTools(app) {
     return text({ output: await app.deliver({ filename, preset, color: color ?? "#000000" }) });
   }
 
-  async function createProject({ name, resolution, parent, open }) {
+  async function createProject({ name, resolution, parent, template, open }) {
     const folderPath = parent === undefined ? app.defaultParent : String(parent);
     if (!isAbsolute(folderPath)) return failure("parent must be an absolute path.");
-    const dir = await app.createProject({ name, parent: folderPath, resolution: resolution ?? "portrait" });
+    if (template !== undefined && findLibraryItem(template)?.kind !== "scene") {
+      const scenes = loadLibrary().filter((item) => item.kind === "scene");
+      return failure(
+        `No scene named ${template}. Available: ${scenes.map((item) => item.name).join(", ")}.`,
+      );
+    }
+    const dir = await app.createProject({
+      name,
+      parent: folderPath,
+      resolution: resolution ?? "portrait",
+    });
+    try {
+      if (template !== undefined) applyScene(template, dir);
+    } catch (error) {
+      // This folder was made a moment ago for this project alone.
+      rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
     if (open !== false) await app.openProject(dir);
-    return text({ path: dir, opened: open !== false });
+    return text({
+      path: dir,
+      opened: open !== false,
+      ...(template !== undefined && { template, variables: readVariables(dir) }),
+    });
   }
 
   function shareableFile(file) {
@@ -1145,10 +1674,15 @@ export function createAgentTools(app) {
     const value = String(file ?? "");
     const candidates = isAbsolute(value)
       ? [value]
-      : [join(dir, normalize(value)), ...SHARE_FOLDERS.map((folder) => join(dir, folder, basename(value)))];
+      : [
+          join(dir, normalize(value)),
+          ...SHARE_FOLDERS.map((folder) => join(dir, folder, basename(value))),
+        ];
     const found = candidates.find(
       (path) =>
-        SHARE_FOLDERS.some((folder) => dirname(path) === join(dir, folder)) && existsSync(path) && statSync(path).isFile(),
+        SHARE_FOLDERS.some((folder) => dirname(path) === join(dir, folder)) &&
+        existsSync(path) &&
+        statSync(path).isFile(),
     );
     if (!found) throw new Error(`No file ${value} directly inside renders/ or snapshots/.`);
     return found;
@@ -1162,18 +1696,29 @@ export function createAgentTools(app) {
       return failure("upload_url is not a URL.");
     }
     if (target.protocol !== "https:" || !target.pathname.includes(SIGNED_UPLOAD_PATH)) {
-      return failure("Only Supabase Storage signed upload URLs (https, /storage/v1/object/upload/sign/) are accepted.");
+      return failure(
+        "Only Supabase Storage signed upload URLs (https, /storage/v1/object/upload/sign/) are accepted.",
+      );
     }
     const path = shareableFile(file);
     const contentType = UPLOAD_TYPES[extname(path).toLowerCase()];
-    if (!contentType) return failure(`Upload MP4, MOV or JPEG files, not ${extname(path) || "this file"}.`);
+    if (!contentType)
+      return failure(`Upload MP4, MOV or JPEG files, not ${extname(path) || "this file"}.`);
     const bytes = readFileSync(path);
     if (bytes.byteLength > MAX_UPLOAD_BYTES) {
-      return failure(`${basename(path)} is ${Math.round(bytes.byteLength / 1e6)} MB; the limit is 50 MB. Deliver a lighter copy.`);
+      return failure(
+        `${basename(path)} is ${Math.round(bytes.byteLength / 1e6)} MB; the limit is 50 MB. Deliver a lighter copy.`,
+      );
     }
-    const response = await fetch(target, { method: "PUT", headers: { "Content-Type": contentType }, body: bytes });
+    const response = await fetch(target, {
+      method: "PUT",
+      headers: { "Content-Type": contentType },
+      body: bytes,
+    });
     if (!response.ok) {
-      return failure(`The upload was refused (${response.status}). ${tail(await response.text(), 400)}`);
+      return failure(
+        `The upload was refused (${response.status}). ${tail(await response.text(), 400)}`,
+      );
     }
     return text({ uploaded: basename(path), bytes: bytes.byteLength, contentType });
   }
@@ -1190,8 +1735,10 @@ export function createAgentTools(app) {
     if (!response.ok || !response.body) return failure(`The download failed (${response.status}).`);
     const type = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
     const fromPath = extname(source.pathname).toLowerCase().replace(".jpeg", ".jpg");
-    const extension = IMPORT_TYPES[type] ?? (Object.values(IMPORT_TYPES).includes(fromPath) ? fromPath : null);
-    if (!extension) return failure(`Import video, image or audio files, not ${type || "this file"}.`);
+    const extension =
+      IMPORT_TYPES[type] ?? (Object.values(IMPORT_TYPES).includes(fromPath) ? fromPath : null);
+    if (!extension)
+      return failure(`Import video, image or audio files, not ${type || "this file"}.`);
     if (Number(response.headers.get("content-length")) > MAX_IMPORT_BYTES) {
       return failure("The file is over 1 GB.");
     }
@@ -1203,8 +1750,14 @@ export function createAgentTools(app) {
       chunks.push(chunk);
     }
     const stem =
-      String(name ?? "").trim() || basename(source.pathname, extname(source.pathname)) || "generated";
-    const safeStem = stem.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+/, "").slice(0, 80) || "generated";
+      String(name ?? "").trim() ||
+      basename(source.pathname, extname(source.pathname)) ||
+      "generated";
+    const safeStem =
+      stem
+        .replace(/[^A-Za-z0-9._-]+/g, "-")
+        .replace(/^[.-]+/, "")
+        .slice(0, 80) || "generated";
     const folder = join(app.projectDir(), IMPORT_DIR);
     mkdirSync(folder, { recursive: true });
     let file = `${safeStem}${extension}`;
@@ -1218,7 +1771,8 @@ export function createAgentTools(app) {
     const referenceFile = mediaFile(reference);
     const strength = intensity === undefined ? 1 : Number(intensity);
     if (!(strength >= 0 && strength <= 1)) return failure("intensity must be between 0 and 1.");
-    if (video !== undefined && !/^[A-Za-z][\w-]*$/.test(String(video))) return failure("video must be an element id.");
+    if (video !== undefined && !/^[A-Za-z][\w-]*$/.test(String(video)))
+      return failure("video must be an element id.");
     const probeDir = mkdtempSync(join(tmpdir(), "glintmotion-color-"));
     let match;
     try {
@@ -1228,16 +1782,44 @@ export function createAgentTools(app) {
         writeFileSync(join(probeDir, "grade.cube"), lutText);
         if (!probeGraded) {
           const probeGrading = JSON.stringify({ lut: { src: "grade.cube", intensity: 1 } });
-          const treatArgs = ["media-treatment", "--project", probeDir, "--file", "index.html", "--selector", "#source"];
-          const treat = await runCaptured([...treatArgs, "--grading", probeGrading, "--apply", "--json"], probeDir, 60);
-          if (treat.code !== 0) throw new Error(`Could not grade the color probe. ${tail(treat.stderr || treat.stdout, 600)}`);
+          const treatArgs = [
+            "media-treatment",
+            "--project",
+            probeDir,
+            "--file",
+            "index.html",
+            "--selector",
+            "#source",
+          ];
+          const treat = await runCaptured(
+            [...treatArgs, "--grading", probeGrading, "--apply", "--json"],
+            probeDir,
+            60,
+          );
+          if (treat.code !== 0)
+            throw new Error(
+              `Could not grade the color probe. ${tail(treat.stderr || treat.stdout, 600)}`,
+            );
           probeGraded = true;
         }
         const output = join(probeDir, "probe.mp4");
-        const args = ["render", probeDir, "--fps", "30", "--quality", "delivery", "--workers", "1", "--output", output];
+        const args = [
+          "render",
+          probeDir,
+          "--fps",
+          "30",
+          "--quality",
+          "delivery",
+          "--workers",
+          "1",
+          "--output",
+          output,
+        ];
         const run = await runCaptured(args, probeDir, 120);
         if (run.code !== 0 || !existsSync(output)) {
-          throw new Error(`The engine could not render the color probe. ${tail(run.stderr || run.stdout, 600)}`);
+          throw new Error(
+            `The engine could not render the color probe. ${tail(run.stderr || run.stdout, 600)}`,
+          );
         }
         return readColorProbe(output);
       };
@@ -1253,9 +1835,20 @@ export function createAgentTools(app) {
     writeFileSync(join(dir, lut), cube);
     if (video === undefined) return text({ lut, ...report });
     const grading = JSON.stringify({ lut: { src: lut, intensity: strength } });
-    const args = ["media-treatment", "--project", dir, "--file", composition ?? "index.html", "--selector", `#${video}`];
+    const args = [
+      "media-treatment",
+      "--project",
+      dir,
+      "--file",
+      composition ?? "index.html",
+      "--selector",
+      `#${video}`,
+    ];
     const run = await runCaptured([...args, "--grading", grading, "--apply", "--json"], dir, 60);
-    if (run.code !== 0) return failure(`The LUT is at ${lut}, but grading #${video} failed. ${tail(run.stderr || run.stdout, 1200)}`);
+    if (run.code !== 0)
+      return failure(
+        `The LUT is at ${lut}, but grading #${video} failed. ${tail(run.stderr || run.stdout, 1200)}`,
+      );
     return text({ lut, graded: `#${video}`, intensity: strength, ...report });
   }
 
@@ -1266,30 +1859,58 @@ export function createAgentTools(app) {
       path: dir,
       versions: rows.length,
       opened: open !== false,
-      ...(unknown.length && { ignored: unknown, hint: "The template declares no variable with these ids." }),
+      ...(unknown.length && {
+        ignored: unknown,
+        hint: "The template declares no variable with these ids.",
+      }),
     });
   }
 
   async function seriesSheet({ at }) {
     const dir = app.projectDir();
     if (!existsSync(join(dir, SERIES_FILE))) {
-      return failure(`The open project has no ${SERIES_FILE}. Make one with glintmotion_create_series.`);
+      return failure(
+        `The open project has no ${SERIES_FILE}. Make one with glintmotion_create_series.`,
+      );
     }
     const times = Array.isArray(at) ? at.map(Number) : [];
-    if (times.length === 0 || times.length > MAX_SERIES_TIMES || times.some((time) => !Number.isFinite(time) || time < 0)) {
+    if (
+      times.length === 0 ||
+      times.length > MAX_SERIES_TIMES ||
+      times.some((time) => !Number.isFinite(time) || time < 0)
+    ) {
       return failure(`at must be 1 to ${MAX_SERIES_TIMES} non-negative times in seconds.`);
     }
     mkdirSync(join(dir, "snapshots"), { recursive: true });
     const output = join(dir, "snapshots", `series_${stamp()}.jpg`);
-    const args = ["compare", dir, "--batch", join(dir, SERIES_FILE), "--at", times.join(","), "--out", output, "--json"];
+    const args = [
+      "compare",
+      dir,
+      "--batch",
+      join(dir, SERIES_FILE),
+      "--at",
+      times.join(","),
+      "--out",
+      output,
+      "--json",
+    ];
     const run = await runCaptured(args, dir, 300);
     const report = parseJson(run.stdout);
     if (run.code !== 0 || !existsSync(output)) {
-      return failure(`The series sheet failed (code ${run.code}). ${tail(run.stderr.trim() || run.stdout.trim(), 1500)}`);
+      return failure(
+        `The series sheet failed (code ${run.code}). ${tail(run.stderr.trim() || run.stdout.trim(), 1500)}`,
+      );
     }
     return {
       content: [
-        { type: "text", text: JSON.stringify({ output, times: report?.times ?? times, repeated: report?.repeated ?? [] }) },
+        {
+          type: "text",
+          text: JSON.stringify({
+            output,
+            times: report?.times ?? times,
+            repeated: report?.repeated ?? [],
+          }),
+        },
         image(readFileSync(output), "image/jpeg"),
       ],
     };
@@ -1298,7 +1919,10 @@ export function createAgentTools(app) {
   function renderReply(job) {
     const reply = text(
       job.status === "running"
-        ? { ...job, hint: "Still rendering. Call glintmotion_render_status with this job and wait_seconds." }
+        ? {
+            ...job,
+            hint: "Still rendering. Call glintmotion_render_status with this job and wait_seconds.",
+          }
         : job,
     );
     return job.status === "failed" ? { ...reply, isError: true } : reply;
@@ -1306,7 +1930,12 @@ export function createAgentTools(app) {
 
   async function render(input) {
     const job = app.renders.start(app.projectDir(), input);
-    return renderReply(await app.renders.wait(job.job, clampNumber(input.wait_seconds, 0, MAX_WAIT_S, RENDER_WAIT_S)));
+    return renderReply(
+      await app.renders.wait(
+        job.job,
+        clampNumber(input.wait_seconds, 0, MAX_WAIT_S, RENDER_WAIT_S),
+      ),
+    );
   }
 
   async function renderStatus({ job, wait_seconds }) {
@@ -1338,6 +1967,8 @@ export function createAgentTools(app) {
     glintmotion_cli: cli,
     glintmotion_effects: effects,
     glintmotion_add_effect: addEffect,
+    glintmotion_import: importWork,
+    glintmotion_add_font: addFont,
   };
 
   return {

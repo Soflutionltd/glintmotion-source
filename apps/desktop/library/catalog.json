@@ -1,0 +1,108 @@
+{
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "author": "Soflution",
+  "items": [
+    {
+      "name": "element-effects",
+      "kind": "component",
+      "title": "Element effects and grades",
+      "description": "66 stackable effects for any element: text, image, video, SVG or a whole group. Light (glow, neon, bloom, drop and long shadow, outline, bevel), colour, 12 finished grades, blur, distortion, texture and reveals, each with keyframes in seconds.",
+      "tags": [
+        "effect",
+        "grade",
+        "color",
+        "glow",
+        "shadow",
+        "blur",
+        "distort",
+        "glitch",
+        "grain",
+        "reveal",
+        "wipe",
+        "mask",
+        "text",
+        "image"
+      ],
+      "files": ["element-effects.js"],
+      "needs": ["gsap"],
+      "usage": "<h1 data-glint-effects='[{\"effect\":\"glow\",\"color\":\"#ff5a1f\",\"radius\":24}]'>Title</h1>"
+    },
+    {
+      "name": "articulated-figure",
+      "kind": "component",
+      "title": "Articulated visitor",
+      "description": "An elegant adult character in SVG who walks with planted feet, stops, turns, looks, blinks, breathes, reaches and follows a path with her hand. Hair and coat follow through and settle. Every pose depends on the time alone.",
+      "tags": [
+        "character",
+        "character-animation",
+        "person",
+        "walk",
+        "gesture",
+        "rig",
+        "svg",
+        "follow-through"
+      ],
+      "files": ["articulated-figure.js"],
+      "needs": [],
+      "usage": "<svg id=\"visitor\" width=\"1920\" height=\"1080\"></svg><script>glintFigure.create('#visitor', {height: 640, ground: 940}).cue('walk', {at: 1, duration: 2.4, from: -180, to: 560, steps: 3}).cue('look', {at: 3.4, duration: 0.6, angle: 10});</script>"
+    },
+    {
+      "name": "frame-to-schedule",
+      "kind": "component",
+      "title": "Frame to schedule",
+      "description": "A line draws a frame of any shape, then its equal lengths unfold onto a schedule with one mark per payment, month or step.",
+      "tags": [
+        "transition",
+        "line",
+        "path",
+        "schedule",
+        "timeline",
+        "finance",
+        "data",
+        "svg",
+        "morph"
+      ],
+      "files": ["frame-to-schedule.js"],
+      "needs": [],
+      "usage": "<svg id=\"line\" width=\"1920\" height=\"1080\"></svg><script>glintSchedule.create('#line', {frame: {points: [{x: 700, y: 200}, {x: 1100, y: 200}, {x: 1100, y: 700}, {x: 700, y: 700}]}, count: 12, line: {from: {x: 300, y: 880}, to: {x: 1620, y: 880}}, draw: {at: 0.5, duration: 1}, pass: {at: 3, duration: 1.6}});</script>"
+    },
+    {
+      "name": "money-text",
+      "kind": "component",
+      "title": "Money text",
+      "description": "Amounts written as their country writes them, fitted to their place once the real font has loaded and revealed behind a mask, with no made-up figures in between. The export stops with the reason when the line cannot fit.",
+      "tags": ["text", "number", "currency", "price", "finance", "reveal", "fit"],
+      "files": ["money-text.js"],
+      "needs": [],
+      "usage": "<p id=\"total\"></p><script>glintMoney.create('#total', {text: '{amount} to finance', values: {amount: 20000}, currency: 'EUR', locale: 'en-IE', maxWidth: 900, size: 72, minSize: 44, at: 1, duration: 0.6});</script>"
+    },
+    {
+      "name": "shape-morph",
+      "kind": "component",
+      "title": "Shape morph",
+      "description": "Turns one SVG shape into another, or through several, whatever their number of points, curves, pieces or starting points. Both ends are the original drawings.",
+      "tags": ["morph", "svg", "shape", "icon", "logo", "path", "transition"],
+      "files": ["shape-morph.js"],
+      "needs": ["gsap"],
+      "usage": "<svg viewBox=\"0 0 100 100\"><path id=\"icon\" d=\"M10 10H90V90H10Z\"/></svg><script>glintMorph.create('#icon', {to: 'M50 5a45 45 0 1 1 0 90a45 45 0 1 1 0 -90Z', at: 1, duration: 0.8});</script>"
+    },
+    {
+      "name": "gallery-schedule",
+      "kind": "scene",
+      "title": "Gallery to payment schedule",
+      "description": "A complete 10 s landscape scene: one line draws a gallery, a visitor walks up to an artwork, and the frame she touches becomes its payment schedule. Artwork, amounts, duration, currency, language and lines of text are variables.",
+      "tags": [
+        "scene",
+        "template",
+        "character",
+        "gallery",
+        "art",
+        "finance",
+        "schedule",
+        "payment"
+      ],
+      "uses": ["articulated-figure", "frame-to-schedule", "money-text"],
+      "usage": "glintmotion_create_project with template 'gallery-schedule', then glintmotion_session set with the variables."
+    }
+  ]
+}

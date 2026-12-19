@@ -1,0 +1,253 @@
+<!doctype html>
+<html
+  lang="en"
+  data-composition-variables='[
+    {"id":"artwork","type":"string","role":"content","label":"Artwork","description":"Picture file of the project. Its proportions are kept.","default":"assets/artwork.svg","format":"image"},
+    {"id":"amount","type":"number","role":"content","label":"Amount to finance","default":20000,"min":1},
+    {"id":"payments","type":"number","role":"content","label":"Number of payments","default":12,"min":1,"max":60,"step":1},
+    {"id":"payment","type":"number","role":"content","label":"One payment","description":"As given by the lender. Never worked out from the amount.","default":2028.29,"min":0.01},
+    {"id":"currency","type":"string","role":"content","label":"Currency","default":"EUR","format":"currency"},
+    {"id":"locale","type":"string","role":"content","label":"Language of the figures","default":"en-IE","format":"locale"},
+    {"id":"amount_text","type":"string","role":"content","label":"Amount line","default":"{amount} to finance"},
+    {"id":"payment_text","type":"string","role":"content","label":"Payments line","default":"{payments} payments of {payment}"},
+    {"id":"notice","type":"string","role":"content","label":"Notice","default":"Indicative simulation"},
+    {"id":"accent","type":"color","role":"style","label":"Accent","default":"#ef6a2a"}
+  ]'
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <script src="lib/glintmotion/articulated-figure.js"></script>
+    <script src="lib/glintmotion/frame-to-schedule.js"></script>
+    <script src="lib/glintmotion/money-text.js"></script>
+    <style>
+      @font-face {
+        font-family: "EB Garamond";
+        font-weight: 500;
+        src: url("assets/fonts/eb-garamond-latin-500-normal.woff2") format("woff2");
+      }
+      @font-face {
+        font-family: "Inter";
+        font-weight: 500;
+        src: url("assets/fonts/inter-latin-500-normal.woff2") format("woff2");
+      }
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: #f7f4ee;
+      }
+      #root {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: radial-gradient(circle at 52% 40%, #fffdf9 0%, #f7f4ee 55%, #efe9df 100%);
+        color: #1a181b;
+      }
+      #wall,
+      #visitor,
+      #line {
+        position: absolute;
+        inset: 0;
+        width: 1920px;
+        height: 1080px;
+        overflow: visible;
+      }
+      #picture {
+        position: absolute;
+        transform-origin: 50% 50%;
+      }
+      #artwork {
+        display: block;
+        width: 100%;
+        height: 100%;
+        box-shadow: 10px 22px 46px rgba(58, 47, 38, 0.24);
+      }
+      #figures {
+        position: absolute;
+        left: 1310px;
+        top: 470px;
+        width: 520px;
+      }
+      #amount {
+        height: 84px;
+        line-height: 84px;
+        font-family: "EB Garamond", serif;
+        font-weight: 500;
+        letter-spacing: -0.01em;
+      }
+      #payments {
+        height: 48px;
+        line-height: 48px;
+        margin-top: 62px;
+        font-family: "Inter", sans-serif;
+        font-weight: 500;
+        letter-spacing: -0.01em;
+      }
+      #notice {
+        height: 28px;
+        line-height: 28px;
+        margin-top: 14px;
+        font-family: "Inter", sans-serif;
+        font-weight: 500;
+        font-size: 22px;
+        color: #655d55;
+        white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-duration="10"
+      data-width="1920"
+      data-height="1080"
+      data-fps="30"
+    >
+      <svg id="wall" aria-hidden="true">
+        <path
+          id="arch"
+          d="M0 930H440V460A395 395 0 0 1 1230 460V930H1920"
+          fill="none"
+          stroke="#1a181b"
+          stroke-width="3"
+        />
+      </svg>
+      <svg id="line" aria-hidden="true"></svg>
+      <div id="picture"><img id="artwork" src="assets/artwork.svg" alt="" data-var-src="artwork" /></div>
+      <svg id="visitor" role="img" aria-label="A visitor looks at the artwork"></svg>
+      <div id="figures">
+        <p id="amount"></p>
+        <p id="payments"></p>
+        <p id="notice"></p>
+      </div>
+    </div>
+    <script>
+      window.__timelines = window.__timelines || {};
+      const values = window.__hyperframes.getVariables();
+      const tl = gsap.timeline({ paused: true });
+
+      // The gallery: one line for the floor and the arch.
+      const arch = document.querySelector("#arch");
+      const archLength = arch.getTotalLength();
+      tl.fromTo(
+        arch,
+        { strokeDasharray: archLength, strokeDashoffset: archLength },
+        { strokeDashoffset: 0, duration: 1.35, ease: "power2.inOut" },
+        0,
+      );
+      tl.fromTo("#artwork", { opacity: 0 }, { opacity: 1, duration: 0.55, ease: "power1.out" }, 1);
+
+      // The visitor.
+      const visitor = glintFigure.create("#visitor", {
+        height: 640,
+        ground: 946,
+        colors: { accent: values.accent },
+      });
+      const hand = { contact: 5.25, end: 7.05 };
+      visitor
+        .cue("walk", { at: 1.75, duration: 2.35, from: -180, to: 565, steps: 3 })
+        .cue("look", { at: 3.85, duration: 0.7, angle: 9 })
+        .cue("gaze", { at: 3.8, duration: 0.5, x: 0.4, y: 0.7 })
+        .cue("blink", { at: 4.72 })
+        .cue("turn", { at: 4.7, duration: 0.8, amount: 0.6 });
+
+      // The picture hangs in slight perspective; its own proportions decide its size.
+      const VIEW = { x: 925, y: 452, width: 360, height: 462, distance: 1900, angle: -11 };
+      // Measured on a copy: the engine sets the picture's own src, which would cut its decoding short.
+      const artwork = new Image();
+      artwork.src = values.artwork;
+      const placePicture = async () => {
+        try {
+          await artwork.decode();
+        } catch {
+          throw new Error(`[gallery-schedule] the artwork ${values.artwork} cannot be read`);
+        }
+        const ratio = artwork.naturalWidth / artwork.naturalHeight;
+        if (!(ratio > 0)) throw new Error(`[gallery-schedule] the artwork ${values.artwork} has no size`);
+        const width = Math.min(VIEW.width, VIEW.height * ratio);
+        const height = width / ratio;
+        Object.assign(document.querySelector("#picture").style, {
+          left: `${VIEW.x - width / 2}px`,
+          top: `${VIEW.y - height / 2}px`,
+          width: `${width}px`,
+          height: `${height}px`,
+          transform: `perspective(${VIEW.distance}px) rotateY(${VIEW.angle}deg)`,
+        });
+        // The frame follows the corners of the picture as the perspective shows them.
+        const angle = (VIEW.angle * Math.PI) / 180;
+        const project = (x, y) => {
+          const scale = VIEW.distance / (VIEW.distance + x * Math.sin(angle));
+          return { x: VIEW.x + x * Math.cos(angle) * scale, y: VIEW.y + y * scale };
+        };
+        const w = width / 2 + 5;
+        const h = height / 2 + 5;
+        const touch = project(-w, Math.max(-h * 0.6, -50));
+        glintSchedule.create("#line", {
+          frame: { points: [touch, project(-w, -h), project(w, -h), project(w, h), project(-w, h)] },
+          count: values.payments,
+          line: { from: { x: 1310, y: 585 }, to: { x: 1830, y: 585 } },
+          stroke: "#1a181b",
+          width: 10,
+          markWidth: 6,
+          draw: { at: 0.85, duration: 1.05 },
+          pass: { at: hand.contact, duration: 1.75 },
+          unfold: 0.8,
+        });
+        // The fingers touch the frame, then accompany the line towards the schedule.
+        visitor.cue("trace", {
+          path: [
+            { x: touch.x - 34, y: touch.y + 7, at: hand.contact },
+            { x: touch.x - 48, y: touch.y - 70 },
+            { x: touch.x - 32, y: touch.y - 30 },
+            { x: touch.x - 44, y: touch.y + 74, at: hand.end },
+          ],
+          lead: 0.7,
+          releaseAt: hand.end,
+          release: 0.75,
+        });
+        const missed = visitor.joints(hand.contact).nearMissed;
+        if (missed > 1) throw new Error(`[gallery-schedule] the hand stops ${Math.round(missed)} px short of the frame`);
+      };
+      window.__hf = window.__hf || {};
+      window.__hf.buildReady = window.__hf.buildReady || {};
+      window.__hf.buildReady.picture = placePicture();
+
+      // The figures come last, once everything has settled.
+      const money = { currency: values.currency, locale: values.locale, maxWidth: 520, duration: 0.6 };
+      const amounts = { amount: values.amount, payments: values.payments, payment: values.payment };
+      glintMoney.create("#amount", {
+        ...money,
+        text: values.amount_text,
+        values: amounts,
+        counts: ["payments"],
+        size: 68,
+        minSize: 40,
+        at: 7.85,
+      });
+      glintMoney.create("#payments", {
+        ...money,
+        text: values.payment_text,
+        values: amounts,
+        counts: ["payments"],
+        size: 36,
+        minSize: 24,
+        at: 8.15,
+      });
+      document.querySelector("#notice").textContent = values.notice;
+      tl.fromTo("#notice", { opacity: 0 }, { opacity: 1, duration: 0.4, ease: "power1.out" }, 8.5);
+
+      window.__timelines["main"] = tl;
+    </script>
+  </body>
+</html>

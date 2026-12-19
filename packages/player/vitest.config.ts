@@ -37,7 +37,7 @@ export default defineConfig({
         },
       },
     },
-    setupFiles: ["./src/slideshow/test-setup.ts"],
+    setupFiles: ["../../scripts/vitest-file-tmp.mjs", "./src/slideshow/test-setup.ts"],
     // Node 25 turns on its own localStorage, which shadows happy-dom's and has no clear().
     execArgv: Object.getOwnPropertyDescriptor(globalThis, "localStorage")
       ? ["--no-experimental-webstorage"]

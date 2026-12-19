@@ -1,3 +1,4 @@
+import { terminalLines } from "@hyperframes/core/terminal-text";
 import {
   duplicateElementInHtml,
   patchElementInHtml,
@@ -19,17 +20,9 @@ import { parseTimeExpression } from "./timeExpr.js";
 import { setCommandExitCode } from "../utils/commandResult.js";
 import { parseSetAssignments, type SetAssignment } from "./a2Mutations.js";
 import { jsonFailure } from "../utils/jsonError.js";
+import { FIELDS_READ_BY_VERB, type MutationVerb } from "./verbFields.js";
 
-export type MutationVerb = "move" | "trim" | "split" | "delete" | "set" | "duplicate";
-
-export const FIELDS_READ_BY_VERB: Record<MutationVerb, readonly string[]> = {
-  move: ["time", "overwrite"],
-  trim: ["start", "end", "duration", "overwrite"],
-  split: ["time"],
-  delete: ["start", "end"],
-  set: ["volume", "rate", "track"],
-  duplicate: ["at"],
-};
+export { FIELDS_READ_BY_VERB, type MutationVerb };
 
 export type MutationDecision =
   | { ok: true; after: string; nextStart: number; nextDuration: number }
@@ -55,7 +48,7 @@ export function refusal(reason: string, fix: string, json: boolean): void {
   setCommandExitCode(2);
   if (json)
     console.log(JSON.stringify({ ...jsonFailure("refused", reason, fix), reason, fix }, null, 2));
-  else console.error(`${reason}; ${fix}.`);
+  else console.error(`${terminalLines(reason)}; ${terminalLines(fix)}.`);
 }
 
 export const isFileChanged = (error: unknown): error is Error =>

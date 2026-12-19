@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { applyLintFixes, lintProject, type HyperframeLintFinding } from "@hyperframes/lint";
+import { terminalText } from "../media-use/lib/terminal-text.mjs";
 import { c } from "../ui/colors.js";
 
 export type LintFixReport = {
@@ -47,9 +48,11 @@ export function printFixes(fixed: LintFixReport[]): void {
     console.log(`${c.dim("◇")}  No automatic fix to apply`);
   }
   for (const fix of fixed) {
-    const where = c.dim(`${fix.file}${fix.applied ? "" : `, skipped: ${fix.reason}`}`);
+    const where = c.dim(
+      terminalText(`${fix.file}${fix.applied ? "" : `, skipped: ${fix.reason}`}`),
+    );
     const label = fix.applied ? `${c.success("◇")}  Fixed` : `${c.warn("⚠")}  Not fixed`;
-    console.log(`${label} ${fix.description} ${where}`);
+    console.log(`${label} ${terminalText(fix.description)} ${where}`);
   }
   console.log();
 }

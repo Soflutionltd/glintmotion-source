@@ -2,15 +2,26 @@
 // Ported from the Studio's viral-clone media.mjs and tool.mjs.
 import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readSync, rmSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { createStagingDir } from "@hyperframes/core/atomic-file";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { deflateSync } from "node:zlib";
+import { createStagingDir, replaceFileAtomically } from "@hyperframes/core/atomic-file";
 import { renameWithRetry } from "@hyperframes/core/rename-retry";
+import { ffmpegWorkingDir, mediaInputArgs } from "@hyperframes/parsers/ff-binaries";
+import { assertLiteralMediaOutput } from "@hyperframes/parsers/literal-media-input";
 import { findFFmpeg, findFFprobe, getFFmpegInstallHint } from "../browser/ffmpeg.js";
 import { recordFolder } from "../utils/projectRecords.js";
 
 const MAX_BUFFER = 1 << 30;
 /** ffmpeg flags on every run. Inline before a spread, the ffprobe `--` contract test reads them as a probe wrapper. */
 const FFMPEG_QUIET = ["-nostdin", "-v", "error"];
+export const GUARDED_RUN_MS = 30_000;
+
+export function guardedLimitReason(err: unknown): string | undefined {
+  const { code, signal } = (err ?? {}) as { code?: unknown; signal?: unknown };
+  return code === "ETIMEDOUT" || signal === "SIGTERM"
+    ? `stopped after ${GUARDED_RUN_MS / 1000} s`
+    : undefined;
+}
 
 /** An error whose message says what to run instead; commands print `fix` as its own line. */
 export class Fix extends Error {
@@ -46,17 +57,29 @@ export function sumOf(terms: string[]): string {
   return `(${sumOf(terms.slice(0, half))})+(${sumOf(terms.slice(half))})`;
 }
 
+const STDERR_KEPT_OFF_THE_JSON_OUTPUT: ["pipe", "pipe", "pipe"] = ["pipe", "pipe", "pipe"];
+
 /** Runs ffmpeg and returns its stdout; `input` is piped to stdin. */
-export function runFfmpeg(args: string[], input?: Buffer, cwd?: string): Buffer {
+export function runFfmpeg(args: string[], input?: Buffer, cwd?: string, timeout?: number): Buffer {
   return execFileSync(ffmpegBin(), [...FFMPEG_QUIET, ...args], {
     maxBuffer: MAX_BUFFER,
     windowsHide: true,
+    stdio: STDERR_KEPT_OFF_THE_JSON_OUTPUT,
     ...(input ? { input } : {}),
     ...(cwd ? { cwd } : {}),
+    ...(timeout ? { timeout } : {}),
   });
 }
 
+export const guardedCwd = (info: VideoInfo): string | undefined =>
+  info.guarded ? ffmpegWorkingDir() : undefined;
+
+export function ffmpegInput(path: string, { playlists = false } = {}): string[] {
+  return [...mediaInputArgs(ffmpegBin(), path, { playlists }), "-i", path];
+}
+
 export function ffmpegToFile(args: string[], out: string, input?: Buffer): string {
+  assertLiteralMediaOutput(out);
   const work = createStagingDir(dirname(out), ".ffmpeg-");
   try {
     const made = join(work, basename(out));
@@ -89,6 +112,8 @@ export interface VideoInfo {
   hdr: boolean;
   transfer?: string;
   codec: string;
+  /** A file a composition names: each run stops after {@link GUARDED_RUN_MS}. */
+  guarded?: boolean;
 }
 
 interface ProbeStream {
@@ -116,12 +141,47 @@ const rate = (text: string | undefined): number => {
 /** A sound's length in seconds. */
 export function probeSeconds(path: string): number {
   if (!existsSync(path)) throw new Fix(`no file at ${path}`, "pass a sound from the project");
+  const bin = ffprobeBin();
   const text = execFileSync(
-    ffprobeBin(),
-    ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", "--", path],
-    { maxBuffer: MAX_BUFFER, windowsHide: true },
+    bin,
+    [
+      "-v",
+      "error",
+      ...mediaInputArgs(bin, path),
+      "-show_entries",
+      "format=duration",
+      "-of",
+      "csv=p=0",
+      "--",
+      path,
+    ],
+    { maxBuffer: MAX_BUFFER, windowsHide: true, stdio: STDERR_KEPT_OFF_THE_JSON_OUTPUT },
   ).toString();
   return Number(text) || 0;
+}
+
+/** The kind of each stream in a file, in order: video, audio, subtitle, data, attachment. */
+export function streamTypes(path: string): string[] {
+  const bin = ffprobeBin();
+  return execFileSync(
+    bin,
+    [
+      "-v",
+      "error",
+      ...mediaInputArgs(bin, path),
+      "-show_entries",
+      "stream=codec_type",
+      "-of",
+      "csv=p=0",
+      "--",
+      path,
+    ],
+    { maxBuffer: MAX_BUFFER, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+  )
+    .toString()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -185,21 +245,29 @@ function startsWithMp4Header(path: string): boolean {
   }
 }
 
-/** Size (as displayed, rotation applied), clock and sound of a video. */
+/** Size (as displayed, rotation applied), clock and sound of a video; `guarded` for a file a composition names. */
 // fallow-ignore-next-line complexity
-export function probeVideo(path: string): VideoInfo {
+export function probeVideo(path: string, { guarded = false } = {}): VideoInfo {
+  if (guarded) path = resolve(path);
   if (!existsSync(path)) throw new Fix(`no file at ${path}`, missingFileFix(path));
+  const bin = ffprobeBin();
+  const formats = mediaInputArgs(bin, path, { playlists: guarded });
   let json: { streams?: ProbeStream[]; format?: { duration?: string } };
   try {
     json = JSON.parse(
       execFileSync(
-        ffprobeBin(),
-        ["-v", "error", "-show_streams", "-show_format", "-of", "json", "--", path],
-        { maxBuffer: MAX_BUFFER, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+        bin,
+        ["-v", "error", ...formats, "-show_streams", "-show_format", "-of", "json", "--", path],
+        {
+          maxBuffer: MAX_BUFFER,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          ...(guarded ? { timeout: GUARDED_RUN_MS, cwd: ffmpegWorkingDir() } : {}),
+        },
       ).toString(),
     );
   } catch (err) {
-    const reason = ffprobeReason(err, path);
+    const reason = (guarded ? guardedLimitReason(err) : undefined) ?? ffprobeReason(err, path);
     throw new Fix(
       `ffprobe cannot read ${path}${reason ? `: ${reason}` : ""}`,
       unreadableFix(reason, startsWithMp4Header(path)),
@@ -236,6 +304,7 @@ export function probeVideo(path: string): VideoInfo {
     hdr: /smpte2084|arib-std-b67/.test(video.color_transfer ?? ""),
     transfer: video.color_transfer,
     codec: video.codec_name ?? "",
+    ...(guarded ? { guarded } : {}),
   };
 }
 
@@ -283,8 +352,7 @@ export function videoClip(
   return {
     input: [
       ...(start > 0 ? ["-ss", String(start)] : []),
-      "-i",
-      path,
+      ...ffmpegInput(path),
       ...(seconds !== undefined ? ["-t", String(seconds)] : []),
     ],
     filters: [],
@@ -373,8 +441,55 @@ export function meanAbsDiff(a: Uint8Array, b: Uint8Array): number {
   return s / (a.length || 1);
 }
 
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+function crc32(buf: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Uint8Array): Buffer {
+  const chunk = Buffer.allocUnsafe(12 + data.length);
+  chunk.writeUInt32BE(data.length, 0);
+  chunk.write(type, 4, 4, "ascii");
+  chunk.set(data, 8);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, 8 + data.length)), 8 + data.length);
+  return chunk;
+}
+
+function encodePng(px: Uint8Array, w: number, h: number, gray: boolean): Buffer {
+  const rowBytes = w * (gray ? 1 : 3);
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0 || px.length < h * rowBytes)
+    throw new Error(`invalid PNG buffer: ${px.length} bytes for ${w}x${h}`);
+  const raw = Buffer.alloc(h * (rowBytes + 1));
+  for (let y = 0; y < h; y++)
+    raw.set(px.subarray(y * rowBytes, (y + 1) * rowBytes), y * (rowBytes + 1) + 1);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = gray ? 0 : 2;
+  return Buffer.concat([
+    PNG_SIGNATURE,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
 /** Writes raw RGB (or grey) bytes as an image; the extension picks the format. */
 export function writeImage(path: string, px: Uint8Array, w: number, h: number, gray = false) {
+  if (extname(path).toLowerCase() === ".png") {
+    assertLiteralMediaOutput(path);
+    replaceFileAtomically(path, encodePng(px, w, h, gray));
+    return path;
+  }
   const header = Buffer.from(`${gray ? "P5" : "P6"}\n${w} ${h}\n255\n`);
   return ffmpegToFile(
     ["-y", "-f", gray ? "pgm_pipe" : "ppm_pipe", "-i", "-", "-frames:v", "1"],

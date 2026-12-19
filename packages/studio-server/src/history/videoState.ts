@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, renameSync, statSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
-import { replaceFileAtomically } from "@hyperframes/core/atomic-file";
+import { createReadStream } from "node:fs";
+import { open, readFile, stat, unlink, type FileHandle } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { replaceFileAtomicallyAsync } from "@hyperframes/core/atomic-file";
+import { terminalText } from "@hyperframes/core/terminal-text";
 import { pinProjectRecord } from "../helpers/safePath.js";
 import { listProjectFilesAsync } from "../helpers/projectSignature.js";
 import { readId } from "./historyId.js";
@@ -90,6 +92,13 @@ function statePath(dir: string): string {
   if (!path) throw new Error("Video state must stay inside the project.");
   return path;
 }
+
+function backupPath(dir: string): string {
+  const path = pinProjectRecord(dir, ".hyperframes/video-state.json.bak");
+  if (!path) throw new Error("Video state backup must stay inside the project.");
+  return path;
+}
+
 const collection = (): ArtifactCollection => ({ latest: null, revisions: {}, unversioned: [] });
 const emptyState = (): VideoState => ({
   version: 1,
@@ -102,31 +111,195 @@ const emptyState = (): VideoState => ({
   snapshots: collection(),
 });
 
-function readState(dir: string): VideoState {
-  if (!existsSync(statePath(dir))) return emptyState();
-  const state: VideoState = JSON.parse(readFileSync(statePath(dir), "utf8"));
+function parseVideoState(text: string): VideoState {
+  const parsed: unknown = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object")
+    throw new SyntaxError("Video state must be an object.");
+  const state = parsed as VideoState;
   if (state.version !== 1 || !state.checks || !state.snapshots || !state.revisions || !state.files)
     throw new Error("Unsupported video-state schema.");
   return state;
 }
 
+async function readValidBackup(dir: string): Promise<VideoState | null> {
+  const path = backupPath(dir);
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    return parseVideoState(text);
+  } catch {
+    return null;
+  }
+}
+
+async function readState(dir: string): Promise<VideoState> {
+  let text: string;
+  try {
+    text = await readFile(statePath(dir), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      return (await readValidBackup(dir)) ?? emptyState();
+    throw error;
+  }
+  try {
+    return parseVideoState(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return (await readValidBackup(dir)) ?? emptyState();
+  }
+}
+
+const STATE_WAIT_MS = 5000;
+
+type RecoveryKind = "missing-backup" | "corrupt-backup" | "corrupt-empty" | null;
+
+async function readStateForRewrite(
+  dir: string,
+  path: string,
+): Promise<{
+  state: VideoState;
+  previousGoodText: string | null;
+  damagedRaw: Buffer | null;
+  recovery: RecoveryKind;
+}> {
+  let raw: Buffer;
+  try {
+    raw = await readFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const restored = await readValidBackup(dir);
+    return {
+      state: restored ?? emptyState(),
+      previousGoodText: null,
+      damagedRaw: null,
+      recovery: restored ? "missing-backup" : null,
+    };
+  }
+  const text = raw.toString("utf8");
+  try {
+    return {
+      state: parseVideoState(text),
+      previousGoodText: text,
+      damagedRaw: null,
+      recovery: null,
+    };
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    const restored = await readValidBackup(dir);
+    return {
+      state: restored ?? emptyState(),
+      previousGoodText: null,
+      damagedRaw: raw,
+      recovery: restored ? "corrupt-backup" : "corrupt-empty",
+    };
+  }
+}
+
+const IGNORED_FILE_SYNC_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EROFS"]);
+
+async function syncParentDirBestEffort(dir: string): Promise<void> {
+  if (process.platform === "win32") return;
+  let dirHandle: FileHandle | undefined;
+  try {
+    dirHandle = await open(dir, "r");
+    await dirHandle.sync().catch(() => undefined);
+  } catch {
+    return;
+  } finally {
+    await dirHandle?.close().catch(() => undefined);
+  }
+}
+
+async function writeDamagedCopy(damaged: string, damagedRaw: Buffer): Promise<boolean> {
+  let handle: FileHandle | undefined;
+  let created = false;
+  try {
+    handle = await open(damaged, "wx", 0o644);
+    created = true;
+    await handle.writeFile(damagedRaw);
+    await handle.sync().catch((error: NodeJS.ErrnoException) => {
+      if (!IGNORED_FILE_SYNC_CODES.has(error.code ?? "")) throw error;
+    });
+    await handle.close();
+    handle = undefined;
+    await syncParentDirBestEffort(dirname(damaged));
+    return true;
+  } catch {
+    if (handle) await handle.close().catch(() => undefined);
+    if (created) await unlink(damaged).catch(() => undefined);
+    return false;
+  }
+}
+
+function logRecoveryWarning(
+  damagedPath: string | null,
+  keptDamaged: boolean,
+  recovery: RecoveryKind,
+): void {
+  if (!recovery) return;
+  if (recovery === "missing-backup") {
+    console.warn(
+      terminalText(
+        "[hyperframes] video-state.json was missing; restored from video-state.json.bak",
+      ),
+    );
+    return;
+  }
+  const kept =
+    keptDamaged && damagedPath
+      ? `kept damaged copy at ${damagedPath}`
+      : `could not keep damaged copy at ${damagedPath ?? "unknown"}`;
+  const outcome =
+    recovery === "corrupt-backup"
+      ? "restored from video-state.json.bak"
+      : "started fresh (no valid backup)";
+  console.warn(
+    terminalText(`[hyperframes] video-state.json was unreadable; ${kept} and ${outcome}`),
+  );
+}
+
+async function rewriteState(dir: string, update: (state: VideoState) => void): Promise<void> {
+  const path = statePath(dir);
+  const bak = backupPath(dir);
+  const { state, previousGoodText, damagedRaw, recovery } = await readStateForRewrite(dir, path);
+  update(state);
+  if (previousGoodText !== null) await replaceFileAtomicallyAsync(bak, previousGoodText, 0o644);
+  const damagedPath = damagedRaw !== null ? `${path}.invalid-${randomUUID()}` : null;
+  const keptDamaged =
+    damagedPath !== null && damagedRaw !== null
+      ? await writeDamagedCopy(damagedPath, damagedRaw)
+      : false;
+  await replaceFileAtomicallyAsync(path, JSON.stringify(state, null, 2) + "\n", 0o644);
+  logRecoveryWarning(damagedPath, keptDamaged, recovery);
+}
+
 async function updateState(dir: string, update: (state: VideoState) => void): Promise<void> {
   const lock = pinProjectRecord(dir, ".hyperframes/video-state-lock");
   if (!lock) throw new Error("Video state lock must stay inside the project.");
-  const release = await takeHistoryOwnership(lock, 5000);
+  const release = await takeHistoryOwnership(lock, STATE_WAIT_MS);
+  const writeHoldingTheLock = rewriteState(dir, update).finally(release);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gaveUp = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          new Error(
+            `The video state did not answer within ${STATE_WAIT_MS} ms. The save may still land later, so save ` +
+              "again only through updateState, which waits for it.",
+          ),
+        ),
+      STATE_WAIT_MS,
+    );
+  });
   try {
-    let state: VideoState;
-    try {
-      state = readState(dir);
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      renameSync(statePath(dir), `${statePath(dir)}.invalid-${randomUUID()}`);
-      state = emptyState();
-    }
-    update(state);
-    replaceFileAtomically(statePath(dir), JSON.stringify(state, null, 2) + "\n", 0o644);
+    await Promise.race([writeHoldingTheLock, gaveUp]);
   } finally {
-    release();
+    clearTimeout(timer);
   }
 }
 
@@ -216,7 +389,7 @@ export interface ArtifactCapture {
 
 export async function beginArtifactCapture(projectDir: string): Promise<ArtifactCapture> {
   const files = await fileHashes(projectDir);
-  const state = readState(projectDir);
+  const state = await readState(projectDir);
   const matches =
     state.historyId !== null &&
     readId(projectDir) === state.historyId &&
@@ -249,7 +422,12 @@ export async function recordArtifacts(
   for (const artifact of artifactsToRecord) {
     const path = artifact.kind === "check" ? artifact.report : artifact.image;
     if (!path || !isAbsolute(path)) throw new Error("Artifact needs an absolute output path.");
-    hashes.set(artifact.id, createHash("sha256").update(readFileSync(path)).digest("hex"));
+    hashes.set(
+      artifact.id,
+      createHash("sha256")
+        .update(await readFile(path))
+        .digest("hex"),
+    );
   }
   const after = await beginArtifactCapture(projectDir);
   const unchanged = after.fingerprint === capture.fingerprint;
@@ -363,7 +541,7 @@ export async function recordRenderSuccess(
   status: RenderRecord["status"] = "completed",
   capture?: ArtifactCapture,
 ): Promise<RenderRecord> {
-  const outputFile = statSync(output);
+  const outputFile = await stat(output);
   if (
     (!outputFile.isFile() && !outputFile.isDirectory()) ||
     (outputFile.isFile() && outputFile.size === 0)

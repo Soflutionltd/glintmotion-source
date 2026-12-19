@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { terminalText } from "@hyperframes/core/terminal-text";
 import { randomUUID } from "node:crypto";
 import { normalizeErrorMessage } from "../utils/errorMessage.js";
 import { telemetryRuntimeOverride } from "./policy.js";
@@ -131,7 +132,7 @@ function warnSeedBackfillFailed(error: string | undefined): void {
   // all. `hyperframes doctor` still surfaces it on demand.
   if (telemetryRuntimeOverride() !== null) return;
   console.warn(
-    `[hyperframes] Could not persist telemetry config${error ? `: ${error}` : ""}. ` +
+    `[hyperframes] Could not persist telemetry config${error ? `: ${terminalText(String(error))}` : ""}. ` +
       "Canary cohort assignment will not be stable across runs.",
   );
 }
@@ -451,6 +452,8 @@ function parseDeRouterBreaker(value: unknown): DeRouterBreaker | undefined {
 export interface HyperframesConfig {
   /** Has the user agreed to download the on-device search model? Undefined means never asked. */
   localEmbeddingEnabled?: boolean;
+  /** May an agent-run `usage` read another tool's sign-in file? Undefined means never asked. */
+  harnessUsageAllowed?: boolean;
   /** Whether anonymous telemetry is enabled (default: true in production) */
   telemetryEnabled: boolean;
   /** Stable anonymous identifier — no PII, just a random UUID */
@@ -748,6 +751,7 @@ function passthroughFields(parsed: Partial<HyperframesConfig>): Partial<Hyperfra
     skillsInstalled: stringList(parsed.skillsInstalled),
     skillsOutdated: stringList(parsed.skillsOutdated),
     localEmbeddingEnabled: consentFrom(parsed.localEmbeddingEnabled),
+    harnessUsageAllowed: consentFrom(parsed.harnessUsageAllowed),
   };
 }
 
@@ -910,7 +914,11 @@ export function writeConfigWithResult(config: HyperframesConfig): ConfigWriteRes
   try {
     // The consent answer changes only through updateLocalModelConsent; a copy read earlier must not undo one.
     return withConfigLock(() =>
-      persistConfig({ ...config, localEmbeddingEnabled: localModelConsentOnDisk() }),
+      persistConfig({
+        ...config,
+        localEmbeddingEnabled: localModelConsentOnDisk(),
+        harnessUsageAllowed: consentOnDisk("harnessUsageAllowed", undefined),
+      }),
     );
   } catch (error) {
     warnSettingsLockedOnce(error);
@@ -930,7 +938,7 @@ function warnSettingsLockedOnce(error: unknown): void {
     process.argv.some((arg) => arg === "--json" || arg.startsWith("--json="))
   )
     return;
-  console.error(`${(error as Error).message} (see \`hyperframes doctor\`).`);
+  console.error(`${terminalText((error as Error).message)} (see \`hyperframes doctor\`).`);
 }
 
 export function updateLocalModelConsent(
@@ -964,11 +972,30 @@ function consentFrom(value: unknown): boolean | undefined {
 }
 
 function localModelConsentOnDisk(): boolean | undefined {
+  return consentOnDisk("localEmbeddingEnabled");
+}
+
+/** Store the person's answer for agent-run `usage`; false when it could not be saved. */
+export function setHarnessUsageAllowed(next: boolean): boolean {
   try {
-    return consentFrom(JSON.parse(readFileSync(configFile(), "utf-8")).localEmbeddingEnabled);
+    return withConfigLock(
+      () => persistConfig({ ...readConfigFresh(), harnessUsageAllowed: next }).ok,
+    );
+  } catch (error) {
+    warnSettingsLockedOnce(error);
+    return false;
+  }
+}
+
+function consentOnDisk(
+  key: "localEmbeddingEnabled" | "harnessUsageAllowed",
+  unreadable: false | undefined = false,
+): boolean | undefined {
+  try {
+    return consentFrom(JSON.parse(readFileSync(configFile(), "utf-8"))[key]);
   } catch (error) {
     // A settings file that exists but cannot be read may hold a no; only a missing one was never asked.
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : false;
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : unreadable;
   }
 }
 

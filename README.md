@@ -27,6 +27,22 @@ it is signed, notarized and updates itself.
 | `skills/`       | The agent skills the app installs for Cursor and Claude Code                                            |
 | `registry/`     | The catalog of blocks and components                                                                    |
 
+## Skills
+
+| Skill                      | What it is for                                                  |
+| -------------------------- | --------------------------------------------------------------- |
+| `/hyperframes`             | Read first for any video: the render contract and the work loop |
+| `/hyperframes-cli`         | The engine's commands, by job                                   |
+| `/hyperframes-registry`    | Ready-made blocks and components                                |
+| `/media-use`               | Music, sound effects, images, voice, grades                     |
+| `/reverse-any-video`       | Rebuild a video file as an editable project                     |
+| `/style-sampling`          | A new episode in a proven style                                 |
+| `/figma`                   | Bring a Figma design into a video                               |
+| `/slideshow`               | A navigable deck                                                |
+| `/remotion-to-hyperframes` | Bring in Remotion and other video code                          |
+| `/motion-quality`          | Text motion that reads cleanly frame by frame                   |
+| `/agent-wrapped`           | A Wrapped film of your agent history                            |
+
 ## Run it from source
 
 You need a Mac with Apple Silicon, Node.js 22 or later and Bun.

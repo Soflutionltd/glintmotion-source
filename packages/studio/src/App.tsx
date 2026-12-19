@@ -18,9 +18,8 @@ import { usePanelLayout } from "./hooks/usePanelLayout";
 import { useFileManager } from "./hooks/useFileManager";
 import { usePreviewPersistence } from "./hooks/usePreviewPersistence";
 import { usePreviewDocumentVersion } from "./hooks/usePreviewDocumentVersion";
-import { useTimelineEditing } from "./hooks/useTimelineEditing";
+import { useTimelineEditing, type ApplyMarqueeSelection } from "./hooks/useTimelineEditing";
 import { useTimelineMoveEditsHandler } from "./hooks/timelineMoveAdapter";
-import type { TimelineZIndexReorderCommit } from "./hooks/useTimelineEditingTypes";
 import type { BlockPreviewInfo } from "./components/sidebar/BlocksTab";
 import { useDomEditSession } from "./hooks/useDomEditSession";
 import { useSdkSelectionSync } from "./hooks/useSdkSelectionSync";
@@ -52,8 +51,7 @@ import { useGestureTrailOverlay } from "./hooks/useGestureTrailOverlay";
 import { EditorShell } from "./components/EditorShell";
 import { useStudioSidePanels } from "./hooks/useStudioSidePanels";
 import { desktopHostHandlers } from "./components/desktop/DesktopTimelineTools";
-import { DesktopTimelineActions } from "./components/desktop/DesktopTimelineActions";
-import { TimelineToolbar } from "./components/TimelineToolbar";
+import { useDesktopTimelineToolbar } from "./components/desktop/useDesktopTimelineToolbar";
 import { StudioPlaybackProvider, StudioShellProvider } from "./contexts/StudioContext";
 import { PanelLayoutProvider } from "./contexts/PanelLayoutContext";
 import { FileManagerProvider } from "./contexts/FileManagerContext";
@@ -88,7 +86,6 @@ export function StudioApp({ readOnlyPreview = false, readOnlyPreviewReason }: St
   const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
   const captionEditMode = useCaptionStore((s) => s.isEditMode);
   const captionHasSelection = useCaptionStore((s) => s.selectedSegmentIds.size > 0);
-  const captionSync = useCaptionSync(projectId);
   const timelineElements = usePlayerStore((s) => s.elements);
   const setSelectedTimelineElementId = usePlayerStore((s) => s.setSelectedElementId);
   const setTimelineSelectionSet = usePlayerStore((s) => s.setSelectedElementIds);
@@ -104,7 +101,6 @@ export function StudioApp({ readOnlyPreview = false, readOnlyPreviewReason }: St
     rightPanelTab: initialUrlStateRef.current.rightPanelTab,
   });
   const editHistory = useStableHandlers(usePersistentEditHistory({ projectId }), projectId);
-  const handleDomZIndexReorderCommitRef = useRef<TimelineZIndexReorderCommit | null>(null);
   const pendingTimelineEditPathRef = useRef(new Set<string>());
   const isGestureRecordingRef = useRef(false);
   const setRefreshKey = useCallback((next: SetStateAction<number>) => {
@@ -119,6 +115,7 @@ export function StudioApp({ readOnlyPreview = false, readOnlyPreviewReason }: St
     setRefreshKey,
   });
   const fileManager = useStableHandlers(fileManagerResult, projectId);
+  const captionSync = useCaptionSync(fileManager);
   const masterCompPath = useMemo(
     () => resolveMasterCompositionPath(fileManager.compositions),
     [fileManager.compositions],
@@ -127,7 +124,7 @@ export function StudioApp({ readOnlyPreview = false, readOnlyPreviewReason }: St
     useActiveComposition({
       projectId,
       initialUrlStateRef,
-      fileTree: fileManager.fileTree,
+      compositions: fileManager.compositions,
       fileTreeLoaded: fileManager.fileTreeLoaded,
       masterCompPath,
       setEditingFile: fileManager.setEditingFile,
@@ -166,6 +163,8 @@ export function StudioApp({ readOnlyPreview = false, readOnlyPreviewReason }: St
   });
   const invalidateGsapCacheRef = useRef<() => void>(() => {});
   const invalidateGsapCache = useCallback(() => invalidateGsapCacheRef.current(), []);
+  const canvasSelectionsRef = useRef<readonly DomEditSelection[]>([]);
+  const applyMarqueeSelectionRef = useRef<ApplyMarqueeSelection>(() => {});
   const timelineEditing = useTimelineEditing({
     projectId,
     activeCompPath,
@@ -176,6 +175,8 @@ export function StudioApp({ readOnlyPreview = false, readOnlyPreviewReason }: St
     recordEdit: editHistory.recordEdit,
     reloadPreview,
     previewIframeRef,
+    canvasSelectionsRef,
+    applyMarqueeSelectionRef,
     pendingTimelineEditPathRef,
     uploadProjectFiles: fileManager.uploadProjectFiles,
     isRecordingRef: isGestureRecordingRef,
@@ -183,7 +184,6 @@ export function StudioApp({ readOnlyPreview = false, readOnlyPreviewReason }: St
     publishSdkSession: sdkHandle.publish,
     forceReloadSdkSession: sdkHandle.forceReload,
     invalidateGsapCache,
-    handleDomZIndexReorderCommitRef,
   });
   const handleTimelineElementsMove = useTimelineMoveEditsHandler(
     timelineEditing.handleTimelineGroupMove,
@@ -324,9 +324,13 @@ export function StudioApp({ readOnlyPreview = false, readOnlyPreviewReason }: St
   });
   const domEditSession = useStableHandlers(domEditSessionResult, projectId);
   domEditSelectionBridgeRef.current = domEditSession.domEditSelection;
-  const { handleDomZIndexReorderCommit: zCommit, handleDomEditElementDelete: del } = domEditSession;
-  handleDomZIndexReorderCommitRef.current = trackedStudioEdit(zCommit);
+  canvasSelectionsRef.current = [
+    ...(domEditSession.domEditSelection ? [domEditSession.domEditSelection] : []),
+    ...domEditSession.domEditGroupSelections,
+  ];
+  const { handleDomEditElementDelete: del } = domEditSession;
   clearDomSelectionRef.current = domEditSession.clearDomSelection;
+  applyMarqueeSelectionRef.current = domEditSession.applyMarqueeSelection;
   handleDomEditElementDeleteRef.current = trackedStudioEdit(del);
   resetKeyframesRef.current = domEditSession.handleResetSelectedElementKeyframes;
   invalidateGsapCacheRef.current = domEditSession.invalidateGsapCache;
@@ -448,15 +452,9 @@ export function StudioApp({ readOnlyPreview = false, readOnlyPreviewReason }: St
     handlePreviewIframeRef,
     refreshPreviewDocumentVersion,
   });
-  const timelineToolbar = useMemo(
-    () => (
-      <TimelineToolbar
-        domEditSession={toolbarSession}
-        onSplitElement={timelineEditing.handleTimelineElementSplit}
-        rightActions={<DesktopTimelineActions />}
-      />
-    ),
-    [toolbarSession, timelineEditing.handleTimelineElementSplit],
+  const timelineToolbar = useDesktopTimelineToolbar(
+    toolbarSession,
+    timelineEditing.handleTimelineElementSplit,
   );
   const handleExport = useCallback(() => {
     void previewPersistence

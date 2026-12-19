@@ -11,7 +11,12 @@ import type { LintContext } from "../context";
 import type { HyperframeLintFinding, LintRule } from "../types";
 import type { ExtractedBlock, OpenTag } from "../utils";
 import { readAttr, truncateSnippet } from "../utils";
-import { collectSimpleStyleRules, combinedTagStyle, tagSimpleSelectors } from "./gsap";
+import {
+  collectSimpleStyleRules,
+  combinedTagStyle,
+  escapeRegExp,
+  tagSimpleSelectors,
+} from "./gsap";
 import { easeFix, originFix, willChangeFix } from "./motionFixes";
 
 type Values = Record<string, number | string>;
@@ -55,6 +60,24 @@ function isTextLine(tag: OpenTag, source: string): boolean {
   return /\p{L}/u.test(inner.replace(/<[^>]*>/g, ""));
 }
 
+/** The tags of a page by each of their ids and classes, read once per page. */
+const tagIndexes = new WeakMap<OpenTag[], Map<string, OpenTag[]>>();
+
+function tagsBySelector(tags: OpenTag[]): Map<string, OpenTag[]> {
+  const known = tagIndexes.get(tags);
+  if (known) return known;
+  const index = new Map<string, OpenTag[]>();
+  for (const tag of tags) {
+    for (const selector of new Set(tagSimpleSelectors(tag))) {
+      const sharing = index.get(selector);
+      if (sharing) sharing.push(tag);
+      else index.set(selector, [tag]);
+    }
+  }
+  tagIndexes.set(tags, index);
+  return index;
+}
+
 /** Tags matched by the last compound of each comma part (`#a .b` -> `.b`). Unresolvable parts match nothing. */
 function resolveTargets(selector: string, tags: OpenTag[]): OpenTag[] {
   return selector.split(",").flatMap((part) => {
@@ -64,17 +87,20 @@ function resolveTargets(selector: string, tags: OpenTag[]): OpenTag[] {
         .split(/[\s>+~]+/)
         .filter(Boolean)
         .at(-1) ?? "";
-    const wanted = last.match(/[#.][\w-]+/g) ?? [];
-    if (wanted.length === 0) return [];
-    return tags.filter((tag) => {
-      const own = tagSimpleSelectors(tag);
-      return wanted.every((token) => own.includes(token));
-    });
+    const [first, ...others] = last.match(/[#.][\w-]+/g) ?? [];
+    if (first === undefined) return [];
+    const index = tagsBySelector(tags);
+    const sharing = index.get(first) ?? [];
+    return others.length === 0
+      ? sharing
+      : sharing.filter((tag) => others.every((token) => index.get(token)?.includes(tag)));
   });
 }
 
 function cssValue(style: string, property: string): string | null {
-  const matches = [...style.matchAll(new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]+)`, "gi"))];
+  const matches = [
+    ...style.matchAll(new RegExp(`(?:^|;)\\s*${escapeRegExp(property)}\\s*:\\s*([^;]+)`, "gi")),
+  ];
   return matches.at(-1)?.[1]?.trim() ?? null;
 }
 

@@ -1,44 +1,49 @@
 {
   "source": "heygen-com/hyperframes",
   "skills": {
+    "agent-wrapped": {
+      "hash": "84f73e0e6fb90d2a",
+      "files": 44,
+      "community": true
+    },
     "figma": {
-      "hash": "674455e54a2df3f5",
-      "files": 3
+      "hash": "09d532370df2e133",
+      "files": 4
     },
     "hyperframes": {
-      "hash": "90b4e96c091ebe16",
-      "files": 80
+      "hash": "5f58dcb0697df48b",
+      "files": 87
     },
     "hyperframes-cli": {
-      "hash": "4164be6dd2c7c434",
-      "files": 13
+      "hash": "99c66c3829faa34d",
+      "files": 14
     },
     "hyperframes-registry": {
-      "hash": "560a5f11064f82c9",
+      "hash": "e75638e2c26e4aef",
       "files": 13
     },
     "media-use": {
-      "hash": "fa655ce936dab4a5",
-      "files": 128
+      "hash": "70baec012fb1095c",
+      "files": 140
     },
     "motion-quality": {
-      "hash": "5f4aa0a62fb5fc89",
+      "hash": "34ea1cb12696289b",
       "files": 1
     },
     "remotion-to-hyperframes": {
-      "hash": "e7982839c333759e",
-      "files": 76
+      "hash": "c6236de24fd17a2d",
+      "files": 77
     },
     "reverse-any-video": {
-      "hash": "addcf365498eb4aa",
+      "hash": "802599079f123105",
       "files": 5
     },
     "slideshow": {
-      "hash": "c022f24e53ce376a",
+      "hash": "7a5c7ecc36ba231c",
       "files": 2
     },
     "style-sampling": {
-      "hash": "5378b0a22d46cd0d",
+      "hash": "14a15ceb1f027339",
       "files": 2
     }
   }

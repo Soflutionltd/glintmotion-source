@@ -19,6 +19,7 @@ export {
 export {
   createRenderJob,
   executeRenderJob,
+  exportAudioMix,
   resolveRenderDebugDir,
   RenderCancelledError,
   RenderQualityError,
@@ -45,6 +46,7 @@ export {
   createOwnedRenderDir,
   listAbandonedRenderDirs,
 } from "./services/render/renderDirOwner.js";
+export type { MissingPathFacts } from "./services/render/missingPath.js";
 export {
   RENDER_REQUEST_VERSION,
   createRenderRequest,

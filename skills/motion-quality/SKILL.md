@@ -1,6 +1,6 @@
 ---
 name: motion-quality
-description: "Make HyperFrames motion read cleanly frame by frame: text that lands without a tick, scales without shaking, and stays sharp. Use when animating text (titles, wordmarks, counters, captions), choosing an ease or a transformOrigin, or reviewing why a render looks jittery, soft or late. Covers the pixel rules measured on the HyperFrames engine, the lint codes that catch them statically, and glintmotion_motion_check, which measures the rendered frames."
+description: "Make text motion read cleanly frame by frame: no tick on landing, no shake while scaling, no softness. Use when animating titles, wordmarks, counters or captions, choosing an ease or transformOrigin, or finding why a render looks jittery, soft or late."
 ---
 
 # Motion quality

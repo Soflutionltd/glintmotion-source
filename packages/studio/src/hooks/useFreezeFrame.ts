@@ -1,13 +1,13 @@
 import { useCallback, useRef } from "react";
 import type { TimelineElement } from "../player";
 import { toAuthoredStart } from "../player/store/timelineElement";
-import { buildPatchTarget } from "../utils/timelineElementSplit";
+import { requirePatchTarget } from "../utils/timelineElementSplit";
 import { buildProjectApiPath } from "../utils/projectRouting";
 import { markStudioWriteToken } from "../utils/studioFileVersion";
 import { serializeStudioFileMutations } from "../utils/studioFileMutationCoordinator";
 import type { RecordEditInput } from "../utils/studioFileHistory";
 import { studioApiFetch } from "../utils/studioApiFetch";
-import { heldFileWordsOf } from "../utils/studioSaveDiagnostics";
+import { heldFileWordsOf, withStatus } from "../utils/studioSaveDiagnostics";
 
 type ProjectFileWriter = (path: string, content: string, expectedContent?: string) => Promise<void>;
 
@@ -52,8 +52,7 @@ export async function requestFreezeFrame(input: {
   element: TimelineElement;
   playhead: number;
 }): Promise<FreezeFrameResponse> {
-  const target = buildPatchTarget(input.element);
-  if (!target) throw new Error("This clip has no id to freeze it by");
+  const target = requirePatchTarget(input.element);
   const expectedVersion = await readVersion(input.projectId, input.path);
   const transactionToken = `freeze:${crypto.randomUUID()}`;
   markStudioWriteToken(transactionToken);
@@ -77,7 +76,7 @@ export async function requestFreezeFrame(input: {
   const held = response.ok ? null : await heldFileWordsOf(response, input.path);
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok || !isFreezeFrameResponse(body)) {
-    throw new Error(held ?? errorOf(body) ?? `Freeze frame failed (${response.status})`);
+    throw new Error(held ?? withStatus(errorOf(body) ?? "Freeze frame failed", response));
   }
   return body;
 }

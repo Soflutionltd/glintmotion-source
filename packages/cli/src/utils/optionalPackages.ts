@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
+import { terminalLines, terminalText } from "@hyperframes/core/terminal-text";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -15,7 +15,9 @@ import { createRequire } from "node:module";
 import { basename, dirname, join, sep } from "node:path";
 import { buildNpmCommand } from "./npxCommand.js";
 import {
+  ensurePrivateCacheDir,
   foreignWritablePath,
+  foreignWritableTree,
   sealCacheInstall,
   trustedCacheRoot,
 } from "@hyperframes/core/cache-dir";
@@ -242,7 +244,7 @@ const writableByOthers = (dir: string, file: string) => !!foreignWritablePath(fi
 
 export function isInstalled(dir: string, name: string): boolean {
   const manifest = manifestPath(dir, name);
-  return existsSync(manifest) && !writableByOthers(dir, manifest);
+  return existsSync(manifest) && !foreignWritableTree(dir, dirname(dir));
 }
 
 export function installedPackagePath(dir: string, name: string): string | null {
@@ -335,7 +337,9 @@ export function sweepStaleStaging(dir: string): void {
       rmSync(stale, { recursive: true, force: true });
     } catch (err) {
       // Best effort: a locked stale dir must not block a viable install, but it stays visible.
-      console.error(`could not remove stale install dir ${stale}: ${(err as Error).message}`);
+      console.error(
+        `could not remove stale install dir ${terminalText(stale)}: ${terminalLines((err as Error).message)}`,
+      );
     }
   }
 }
@@ -350,9 +354,10 @@ export async function install(
   version: string,
   run: (args: string[], cwd: string) => Promise<void> = (args, cwd) => runNpm(args, undefined, cwd),
 ): Promise<void> {
+  ensurePrivateCacheDir(dirname(dir), dirname(dir));
   sweepStaleStaging(dir);
   const staging = `${dir}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-  mkdirSync(staging, { recursive: true, mode: 0o700 });
+  ensurePrivateCacheDir(staging, dirname(dir));
   writeFileSync(join(staging, "package.json"), "{}");
   try {
     await run(
@@ -385,5 +390,5 @@ const defaultDeps: OptionalPackageDeps = {
   loadBesideCli: (name) => (name === "sharp" ? null : loadBesideCli(name)),
   loadInstalled,
   install,
-  log: (line) => console.error(line),
+  log: (line) => console.error(terminalLines(line)),
 };

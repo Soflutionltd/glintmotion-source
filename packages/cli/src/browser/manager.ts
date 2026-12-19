@@ -1,5 +1,6 @@
 // fallow-ignore-file code-duplication
 import { spawnSync } from "node:child_process";
+import { terminalLines, terminalText } from "@hyperframes/core";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -23,11 +24,17 @@ import {
 } from "@hyperframes/engine/chrome-host-ceiling";
 import { getFreeDiskMb } from "../telemetry/system.js";
 import { BrowserDownloadStalledError, installInChild } from "./installInChild.js";
-import { normalizeErrorMessage } from "../utils/errorMessage.js";
+import {
+  LINUX_ARM_BROWSER_STEPS,
+  normalizeErrorMessage,
+  SetupStepsError,
+} from "../utils/errorMessage.js";
 import { runRenderSetupWorker } from "../utils/cancellableProcess.js";
 import { unzipArchive } from "./unzipArchive.js";
 import {
-  foreignWritablePath,
+  assertPrivateCachePath,
+  ensurePrivateCacheDir,
+  foreignWritableTree,
   sealCacheInstall,
   trustedCacheRoot,
 } from "@hyperframes/core/cache-dir";
@@ -156,7 +163,7 @@ export async function withInstallLock<T>(
   // recursive:false below needs the parent to already exist (unlike `mkdir -p`).
   // Keep lock dirs outside CACHE_DIR so force-clearing the Chrome cache cannot
   // delete another installer's in-flight lock.
-  if (!existsSync(CACHE_ROOT_DIR)) mkdirSync(CACHE_ROOT_DIR, { recursive: true });
+  ensurePrivateCacheDir(CACHE_ROOT_DIR, CACHE_ROOT_DIR);
   let deadline = Date.now() + timings.staleMs;
   const waitStart = Date.now();
   let lastNoticeMs = 0;
@@ -321,7 +328,7 @@ async function findFromHyperframesCache(): Promise<CacheLookupResult> {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     const suffix = code ? ` (${code})` : "";
     console.warn(
-      `[hyperframes] Browser cache read failed${suffix}: ${normalizeErrorMessage(err)}. Falling back to system Chrome or a fresh download.`,
+      `[hyperframes] Browser cache read failed${terminalText(suffix)}: ${terminalLines(normalizeErrorMessage(err))}. Falling back to system Chrome or a fresh download.`,
     );
     installed = [];
   }
@@ -341,7 +348,7 @@ async function findFromHyperframesCache(): Promise<CacheLookupResult> {
   if (
     match &&
     isPinnedHeadlessShell(match.executablePath) &&
-    !foreignWritablePath(match.executablePath, CACHE_ROOT_DIR)
+    !foreignWritableTree(dirname(match.executablePath), CACHE_ROOT_DIR)
   ) {
     return { result: { executablePath: match.executablePath, source: "cache" } };
   }
@@ -423,7 +430,7 @@ function warnSystemFallbackOnce(executablePath: string): void {
   if (isHeadlessShellBinary(executablePath)) return;
   _warnedSystemFallback = true;
   console.warn(
-    `[hyperframes] Using system Chrome at ${executablePath}; HeadlessExperimental.beginFrame is unavailable in regular Chrome builds, so the perf-optimized capture path falls back to screenshot mode. Install chrome-headless-shell for the optimized path:\n  npx @puppeteer/browsers install chrome-headless-shell\n(Or set HYPERFRAMES_BROWSER_PATH to point at an existing chrome-headless-shell binary.)`,
+    `[hyperframes] Using system Chrome at ${terminalText(executablePath)}; HeadlessExperimental.beginFrame is unavailable in regular Chrome builds, so the perf-optimized capture path falls back to screenshot mode. Install chrome-headless-shell for the optimized path:\n  npx @puppeteer/browsers install chrome-headless-shell@${managedChromeVersion()}\n(Or set HYPERFRAMES_BROWSER_PATH to point at an existing chrome-headless-shell binary.)`,
   );
 }
 
@@ -461,7 +468,7 @@ export async function findBrowser(): Promise<BrowserResult | undefined> {
   if (fromCache.result) return fromCache.result;
   if (fromCache.staleHyperframesCachePath) {
     console.warn(
-      `[browser] Cached binary missing, not the pinned build, or writable by another account at ${fromCache.staleHyperframesCachePath} — re-downloading...`,
+      `[browser] Cached binary missing, not the pinned build, or writable by another account at ${terminalText(fromCache.staleHyperframesCachePath)} — re-downloading...`,
     );
     try {
       return await withInstallLock(() => downloadBrowser());
@@ -479,6 +486,32 @@ export async function findBrowser(): Promise<BrowserResult | undefined> {
     warnSystemFallbackOnce(fromSystem.executablePath);
   }
   return fromSystem;
+}
+
+function refuseMissingConfiguredBrowser(): void {
+  const configured = browserPathFromEnv();
+  if (configured && !existsSync(configured.path)) {
+    throw new Error(
+      `${configured.name} is set to ${configured.path}, which does not exist. Fix the path or unset it.`,
+    );
+  }
+}
+
+async function findBeforeDownload(options?: EnsureBrowserOptions): Promise<CacheLookupResult> {
+  refuseMissingConfiguredBrowser();
+  const fromEnv = findFromEnv();
+  if (fromEnv) return { result: fromEnv };
+  if (options?.force) return {};
+  return options?.preferManagedChrome ? findFromHyperframesCache() : findFromCache();
+}
+
+/** Render's browser without downloading: undefined means render downloads it first; throws where render refuses. */
+export async function findRenderBrowser(): Promise<BrowserResult | undefined> {
+  const found = await findBeforeDownload({ preferManagedChrome: true });
+  if (found.result) return found.result;
+  if (isLinuxArm()) return findBrowser();
+  assertPrivateCachePath(dirname(CACHE_ROOT_DIR), CACHE_ROOT_DIR);
+  return undefined;
 }
 
 /**
@@ -509,7 +542,7 @@ async function ensureLinuxArmBrowser(options?: EnsureBrowserOptions): Promise<Br
     if (result.status === 0) {
       const afterInstall = await findBrowser();
       if (afterInstall) {
-        console.error(`\n✅ Chromium installed at ${afterInstall.executablePath}\n`);
+        console.error(`\n✅ Chromium installed at ${terminalText(afterInstall.executablePath)}\n`);
         return afterInstall;
       }
     } else {
@@ -521,12 +554,9 @@ async function ensureLinuxArmBrowser(options?: EnsureBrowserOptions): Promise<Br
   }
 
   // Could not auto-install — give clear manual instructions.
-  throw new Error(
-    `Chrome Headless Shell is not available for Linux ARM64 (DGX Spark, GB10, Jetson).\n\n` +
-      `Install Chromium manually and point hyperframes to it:\n\n` +
-      `  sudo apt-get install -y chromium-browser\n` +
-      `  export HYPERFRAMES_BROWSER_PATH=$(which chromium-browser)\n\n` +
-      `Then re-run your command. The HYPERFRAMES_BROWSER_PATH env var persists for the session.`,
+  throw new SetupStepsError(
+    `Chrome Headless Shell is not available for Linux ARM64 (DGX Spark, GB10, Jetson).`,
+    LINUX_ARM_BROWSER_STEPS,
   );
 }
 
@@ -576,33 +606,19 @@ export async function ensureBrowser(options?: EnsureBrowserOptions): Promise<Bro
 async function ensureBrowserInCurrentProcess(
   options?: EnsureBrowserOptions,
 ): Promise<BrowserResult> {
-  const configured = browserPathFromEnv();
-  if (configured && !existsSync(configured.path)) {
-    throw new Error(
-      `${configured.name} is set to ${configured.path}, which does not exist. Fix the path or unset it.`,
+  const found = await findBeforeDownload(options);
+  if (found.result) return found.result;
+  if (found.staleHyperframesCachePath) {
+    console.warn(
+      `[browser] Cached binary missing, not the pinned build, or writable by another account at ${terminalText(found.staleHyperframesCachePath)} — re-downloading...`,
     );
+    return withInstallLock(() => downloadBrowser(options));
   }
-  const fromEnv = findFromEnv();
-  if (fromEnv) return fromEnv;
-
-  if (!options?.force) {
-    const fromCache = await (options?.preferManagedChrome
-      ? findFromHyperframesCache()
-      : findFromCache());
-    if (fromCache.result) return fromCache.result;
-    if (fromCache.staleHyperframesCachePath) {
-      console.warn(
-        `[browser] Cached binary missing, not the pinned build, or writable by another account at ${fromCache.staleHyperframesCachePath} — re-downloading...`,
-      );
-      return withInstallLock(() => downloadBrowser(options));
-    }
-
-    if (!options?.preferManagedChrome) {
-      const fromSystem = findSystemBrowser();
-      if (fromSystem) {
-        warnSystemFallbackOnce(fromSystem.executablePath);
-        return fromSystem;
-      }
+  if (!options?.force && !options?.preferManagedChrome) {
+    const fromSystem = findSystemBrowser();
+    if (fromSystem) {
+      warnSystemFallbackOnce(fromSystem.executablePath);
+      return fromSystem;
     }
   }
 
@@ -712,7 +728,8 @@ function wrapDownloadFailureWithBrowserPathHint(
       `  export HYPERFRAMES_BROWSER_PATH="${installed}"\n\n` +
       `Run \`hyperframes doctor\` to see which Chrome was found. Then re-run your command. `
     : `No Chrome or Chromium was found on this machine. Install Google Chrome, then set ` +
-      `HYPERFRAMES_BROWSER_PATH to its executable and re-run your command. `;
+      `HYPERFRAMES_BROWSER_PATH to its executable. Run \`hyperframes doctor\` to see which ` +
+      `Chrome was found. Then re-run your command. `;
   const message =
     `Failed to install chrome-headless-shell ${managedChromeVersion()}: ${original}${unzipErrors}\n\n` +
     pointAt +
@@ -736,7 +753,9 @@ export async function retryOnStall<T>(
       return await run();
     } catch (err) {
       if (!(err instanceof BrowserDownloadStalledError) || attempt >= attempts) throw err;
-      console.warn(`[hyperframes] ${err.message} Retrying (${attempt}/${attempts - 1}).`);
+      console.warn(
+        `[hyperframes] ${terminalLines(err.message)} Retrying (${attempt}/${attempts - 1}).`,
+      );
       clear();
     }
   }
@@ -855,7 +874,7 @@ async function downloadBrowser(options?: EnsureBrowserOptions): Promise<BrowserR
   const unzipLog = { lines: [] as string[] };
   const install = stagedInstaller(browsers, platform, stagingDir, options, unzipLog);
   const runInstall = () => {
-    mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+    ensurePrivateCacheDir(stagingDir, CACHE_ROOT_DIR);
     return install();
   };
 
@@ -866,7 +885,7 @@ async function downloadBrowser(options?: EnsureBrowserOptions): Promise<BrowserR
           () =>
             installWithCorruptArchiveRecovery(runInstall, clearStaging, (err) =>
               console.warn(
-                `[hyperframes] Downloaded browser archive was corrupt (${normalizeErrorMessage(err)}); re-downloading.`,
+                `[hyperframes] Downloaded browser archive was corrupt (${terminalLines(normalizeErrorMessage(err))}); re-downloading.`,
               ),
             ),
           clearStaging,
@@ -917,7 +936,7 @@ function moveStagedInstallIntoCache(
   const target = join(CACHE_DIR, relative(stagingDir, staged.path));
   const aside = join(CACHE_ROOT_DIR, `${REPLACED_PREFIX}${randomUUID()}`);
   sealCacheInstall(staged.path, stagingDir);
-  mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
+  ensurePrivateCacheDir(dirname(target), CACHE_ROOT_DIR, 0o755);
   let replaced = false;
   try {
     renameSync(target, aside);
@@ -933,7 +952,10 @@ function moveStagedInstallIntoCache(
   }
   if (replaced) removeLeftover(aside);
   sealCacheInstall(target, CACHE_ROOT_DIR);
-  return join(target, relative(staged.path, staged.executablePath));
+  return assertPrivateCachePath(
+    join(target, relative(staged.path, staged.executablePath)),
+    CACHE_ROOT_DIR,
+  );
 }
 
 const STAGING_PREFIX = ".chrome-staging-";

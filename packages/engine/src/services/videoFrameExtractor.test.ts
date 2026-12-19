@@ -1,4 +1,3 @@
-// fallow-ignore-file code-duplication
 import { vi, afterAll, beforeAll, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -361,6 +360,7 @@ describe("resolveVideoExtractionDuration", () => {
         const planned = { ...parsed, start };
         const runtimeDuration = resolveRuntimeMediaClipDuration({
           isVideo: true,
+          loops: loop,
           sourceDuration: 3,
           hostRemaining: 15 - start,
           explicitDuration: null,
@@ -708,6 +708,29 @@ describe("video extraction failure taxonomy and bounded retry", () => {
     }
   });
 
+  it("warns about a missing source with control characters shown as visible escapes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hf-extract-missing-"));
+    const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const src = "missing\x1b[2J\x07\x9b.mp4";
+      const video = { id: "v1", src, start: 0, end: 1, mediaStart: 0, loop: false };
+      const result = await extractAllVideoFrames([{ ...video, hasAudio: false }], dir, {
+        fps: 30,
+        outputDir: join(dir, "out"),
+        assetRoots: [dir],
+      });
+      expect(result.errors).toEqual([expect.objectContaining({ kind: "source_missing" })]);
+      const warning = write.mock.calls
+        .map(([chunk]) => String(chunk))
+        .find((chunk) => chunk.includes("could not be resolved on disk"));
+      expect(warning).toContain('src="missing\\x1b[2J\\x07\\x9b.mp4"');
+      for (const control of ["\u001b", "\u0007", "\u009b"]) expect(warning).not.toContain(control);
+    } finally {
+      write.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([".git/clip.mp4", ".hyperframes/clip.mp4", ".ssh/clip.mp4"])(
     "treats the private project file %s as a missing source",
     async (src) => {
@@ -834,11 +857,11 @@ describe("resolveFrameFormat", () => {
   );
   function expectedFormat({ videoCodec, hasAlpha, alphaPlaneDecoded, requested }: FormatCase) {
     const sidecar = videoCodec === "vp9" || videoCodec === "vp8";
-    const keepsPng = hasAlpha || (sidecar && alphaPlaneDecoded !== false);
+    const keepsPng = sidecar ? alphaPlaneDecoded !== false : hasAlpha;
     return keepsPng || requested === "png" ? "png" : "jpg";
   }
 
-  it("lets VP8/VP9 leave png only when a decode probe found no alpha plane", () => {
+  it("lets VP8/VP9 leave png only when a decode probe found no alpha plane, whatever the tag says", () => {
     expect(formatCases).toHaveLength(72);
     for (const { requested, ...fields } of formatCases) {
       const actual = resolveFrameFormat(metadata(fields), requested);
@@ -850,6 +873,10 @@ describe("resolveFrameFormat", () => {
     expect(resolveFrameFormat(metadata({ videoCodec: "vp8", alphaPlaneDecoded: false }))).toBe(
       "jpg",
     );
+    const chromeRecording = { videoCodec: "vp9", hasAlpha: true, alphaPlaneDecoded: false };
+    expect(resolveFrameFormat(metadata(chromeRecording))).toBe("jpg");
+    expect(resolveFrameFormat(metadata(chromeRecording), "png")).toBe("png");
+    expect(resolveFrameFormat(metadata({ videoCodec: "vp9", hasAlpha: true }))).toBe("png");
   });
 });
 

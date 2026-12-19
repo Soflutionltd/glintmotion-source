@@ -14,7 +14,7 @@ Or use directly with npx:
 npx hyperframes <command>
 ```
 
-**Requirements:** Node.js >= 22, FFmpeg
+**Requirements:** Node.js >= 22.19, FFmpeg
 
 ## Commands
 
@@ -82,7 +82,8 @@ npx hyperframes render -o output.mp4
 npx hyperframes render -c ./my-composition.html -o output.mp4
 ```
 
-A render stops when the process that started it exits. To keep one running after
+A render stops when the process that started it exits, and says so under
+`Render cancelled: render_cancelled_parent_exited`. To keep one running after
 its launcher exits, set `HYPERFRAMES_RENDER_DETACHED=1` and start it in its own
 process group, e.g. `bash -c 'set -m; HYPERFRAMES_RENDER_DETACHED=1 npx hyperframes render -o out.mp4 < /dev/null > render.log 2>&1 &'`.
 
@@ -112,31 +113,24 @@ blur summary. Consumers must ignore unknown versions and fields. A `--docker` re
 launcher. In batch mode each manifest row carries the same `reference_background` value (`null` until the row completes, and for a
 row that failed).
 
-### `publish`
+### `share`
 
-Upload a project directory and get a hosted URL that keeps working after the CLI exits.
-Published projects are private by default:
+To share a rendered video for review, sign in and run `share` from your project
+directory. Choose who can open the review when prompted.
 
 ```bash
-npx hyperframes publish
-npx hyperframes publish ./my-video
-npx hyperframes publish --public
-npx hyperframes publish --yes
+npx hyperframes auth login
+npx hyperframes share
 ```
 
-Signed-out publishing returns an authentication-required claim URL; opening it
-lets someone sign in and claim the project. Sign in first with
-`npx hyperframes auth login` to publish an owned project you can update. Use
-`--public` to make the claimed project visible to anyone. `--yes` only skips the
-confirmation prompt and does not change visibility.
+In scripts, pass an explicit audience. See the [share reference](https://hyperframes.heygen.com/packages/cli#share) for the options.
 
-Signed-in publishers can use `--update <url-or-id>` to target an existing project
-or `--space <space-id>` to publish into a shared team space. If the requested
-project is missing or inaccessible, publishing can create a new project instead;
-check the printed URL and status.
+### `publish`
 
-See the [publish reference](https://hyperframes.heygen.com/packages/cli#publish)
-for all options, including video proxy settings.
+`publish` is deprecated for new projects. Existing published URLs still work.
+To update one, sign in and run `npx hyperframes publish --update <url-or-id>`.
+If the target is missing or inaccessible, check the printed URL and status:
+the service can create a new project. See the [legacy publish options](https://hyperframes.heygen.com/packages/cli#publish).
 
 ### `lint`
 
@@ -160,10 +154,10 @@ npx hyperframes compositions
 
 ### `benchmark`
 
-Run rendering benchmarks:
+Run rendering benchmarks for a project directory containing `index.html`:
 
 ```bash
-npx hyperframes benchmark ./my-composition.html
+npx hyperframes benchmark ./my-video
 ```
 
 ### `doctor`

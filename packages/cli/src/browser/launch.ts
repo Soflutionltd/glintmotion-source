@@ -1,5 +1,7 @@
-import type { ChildProcess } from "node:child_process";
+import { ChildProcess } from "node:child_process";
 import {
+  absorbBrowserPipeErrors,
+  answerPageDialogs,
   inAgentSandbox,
   isOneProcessOverPipe,
   launchWithChromeSandboxFallback,
@@ -12,14 +14,15 @@ import { explainChromeLaunchFailure } from "@hyperframes/engine/chrome-startup";
 import type { Browser, LaunchOptions, Page, PuppeteerNode } from "puppeteer-core";
 import { withHyperframesBrowserMarker } from "@hyperframes/core/browser-marker";
 import { buildChromeLaunchEnv } from "@hyperframes/core/chrome-env";
+import { terminalLines } from "@hyperframes/core/terminal-text";
 import {
   resolveCaptureBrowserGpuMode,
   type BrowserGpuMode,
   type ResolvedBrowserGpuMode,
 } from "./gpuPolicy.js";
-import { normalizeErrorMessage, notePageCrash } from "../utils/errorMessage.js";
+import { normalizeErrorMessage, notePageCrash, stackOrMessage } from "../utils/errorMessage.js";
 import { requestCliExit } from "../utils/commandResult.js";
-import { processIsAlive } from "../utils/processTree.js";
+import { processIsAlive, terminateWindowsProcessTree } from "../utils/processTree.js";
 import { chromeDescendants, reapChromeTree } from "./chromeTree.js";
 import { watchChromeTree, type ChromeWatchdog } from "./windowsChromeWatchdog.js";
 
@@ -33,6 +36,7 @@ const pending = new Map<Promise<Browser>, AbortController>();
 const diagnosing = new Set<AbortController>();
 const sessionCleanups = new Set<() => Promise<void>>();
 const CLOSE_GRACE_MS = 1_000;
+const FORCED_EXIT_WAIT_MS = 2_000;
 const LAUNCH_TIMEOUT_MS = 30_000;
 const SLOW_START_NOTICE_MS = 5_000;
 const EXIT_POLL_MS = 50;
@@ -55,7 +59,7 @@ function stopForSignal(signal: "SIGINT" | "SIGTERM"): void {
   void shutdown.then(
     () => requestCliExit(signal === "SIGINT" ? 130 : 143),
     (error: unknown) => {
-      console.error("Browser shutdown failed:", error);
+      console.error("Browser shutdown failed:", terminalLines(stackOrMessage(error)));
       requestCliExit(1);
     },
   );
@@ -174,17 +178,21 @@ async function launchOwnedBrowser(
   ownSignals();
   const abort = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
-  const launchedAt = Date.now();
   const launch = untilLaunchOrAbort(
-    puppeteer.launch({
-      ...options,
-      args: withHyperframesBrowserMarker(options.args),
-      env: buildChromeLaunchEnv(options.env),
-      pipe: true,
-      signal,
-      handleSIGINT: false,
-      handleSIGTERM: false,
-    }),
+    puppeteer
+      .launch({
+        ...options,
+        args: withHyperframesBrowserMarker(options.args),
+        env: buildChromeLaunchEnv(options.env),
+        pipe: true,
+        signal,
+        handleSIGINT: false,
+        handleSIGTERM: false,
+      })
+      .then((launched) => {
+        absorbBrowserPipeErrors(launched);
+        return launched;
+      }),
     signal,
   );
   const limit = options.timeout ?? LAUNCH_TIMEOUT_MS;
@@ -202,13 +210,18 @@ async function launchOwnedBrowser(
     const child = browser.process();
     if (!child) throw new Error("A launched browser has no owned process.");
     browsers.add(browser);
-    const watchdog = watchChromeTree(child, launchedAt);
+    const watchdog = watchChromeTree(child);
     if (watchdog) watchdogs.set(browser, watchdog);
     gracefulClose.set(browser, browser.close.bind(browser));
     browser.close = () => closeManagedBrowser(browser);
     const newPage = browser.newPage;
-    browser.newPage = async (...args) => closeOnRendererCrash(await newPage.apply(browser, args));
+    browser.newPage = async (...args) => {
+      const page = closeOnRendererCrash(await newPage.apply(browser, args));
+      answerPageDialogs(page);
+      return page;
+    };
     child.once("exit", () => {
+      void watchdog?.release(true);
       browsers.delete(browser);
       destroyBrowserPipes(child);
     });
@@ -287,7 +300,7 @@ async function closeBrowser(browser: Browser): Promise<void> {
   try {
     clean = await closedWithoutKill(browser);
   } finally {
-    watchdogs.get(browser)?.release(clean);
+    void watchdogs.get(browser)?.release(clean);
   }
 }
 
@@ -300,43 +313,65 @@ function closeGracefully(browser: Browser): Promise<void> {
   return (gracefulClose.get(browser) ?? (() => browser.close()))();
 }
 
+async function killWithChildren(child: ChildProcess): Promise<void> {
+  const ours = child instanceof ChildProcess && child.pid !== undefined;
+  if (process.platform !== "win32" || !ours) return void child.kill("SIGKILL");
+  await terminateWindowsProcessTree(child.pid).catch(() => child.kill("SIGKILL"));
+}
+
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+async function waitForForcedExit(child: ChildProcess, exited: Promise<void>): Promise<void> {
+  if (hasExited(child)) return;
+  let timer: NodeJS.Timeout | undefined;
+  let poll: NodeJS.Timeout | undefined;
+  const exitLimit = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("Browser process did not exit after forced shutdown.")),
+      FORCED_EXIT_WAIT_MS,
+    );
+  });
+  const goneBeforeExitEvent = new Promise<void>((resolve) => {
+    poll = setInterval(() => {
+      if (child.pid === undefined || !processIsAlive(child.pid)) resolve();
+    }, EXIT_POLL_MS);
+  });
+  try {
+    await Promise.race([exited, goneBeforeExitEvent, exitLimit]);
+  } finally {
+    clearTimeout(timer);
+    clearInterval(poll);
+  }
+}
+
 async function closedWithoutKill(browser: Browser): Promise<boolean> {
   const child = browser.process();
   if (!child) throw new Error("A managed browser lost its owned process.");
-  if (child.exitCode !== null || child.signalCode !== null) return false;
-  const tree = await descendantsToReap(child.pid);
+  if (hasExited(child)) return false;
   const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  const tree = await descendantsToReap(child.pid);
   let timer: NodeJS.Timeout | undefined;
-  let poll: NodeJS.Timeout | undefined;
   const grace = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, CLOSE_GRACE_MS);
   });
   try {
-    await Promise.race([
-      closeGracefully(browser).catch((error: unknown) =>
-        console.warn("Browser close failed:", error),
-      ),
-      grace,
-    ]);
-    const clean = child.exitCode !== null || child.signalCode !== null;
-    if (!clean) child.kill("SIGKILL");
+    if (!hasExited(child)) {
+      await Promise.race([
+        closeGracefully(browser).catch((error: unknown) =>
+          console.warn("Browser close failed:", terminalLines(stackOrMessage(error))),
+        ),
+        grace,
+      ]);
+    }
+    const clean = hasExited(child);
+    if (!clean) await killWithChildren(child);
     clearTimeout(timer);
-    const exitLimit = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error("Browser process did not exit after forced shutdown.")),
-        CLOSE_GRACE_MS,
-      );
-    });
-    const goneBeforeExitEvent = new Promise<void>((resolve) => {
-      poll = setInterval(() => {
-        if (child.pid === undefined || !processIsAlive(child.pid)) resolve();
-      }, EXIT_POLL_MS);
-    });
-    await Promise.race([exited, goneBeforeExitEvent, exitLimit]);
+    await waitForForcedExit(child, exited);
     await reapChromeTree(tree).catch(() => undefined);
     return clean;
   } finally {
     clearTimeout(timer);
-    clearInterval(poll);
   }
 }

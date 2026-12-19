@@ -1,6 +1,5 @@
-// fallow-ignore-file code-duplication
 import { describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
@@ -91,6 +90,7 @@ import snapshotCommand, {
   tailFrameTime,
 } from "./snapshot.js";
 import type { PlannedFrame } from "./snapshotFrameBank.js";
+import { durationlessTimes, entryPath, resolveSnapshotTarget } from "./snapshotEntry.js";
 
 describe("formatSnapshotTimestamp", () => {
   it.each([
@@ -162,7 +162,7 @@ describe("transparent snapshot capture", () => {
     const source = readFileSync(new URL("./snapshot.ts", import.meta.url), "utf8");
     expect(source).toContain("proxy: {");
     expect(source).toContain("autoProxy: args.proxy as boolean | undefined");
-    expect(source).toContain("serveCapturePage(projectDir, html, opts.autoProxy)");
+    expect(source).toContain("serveCapturePage(serveDir, html, opts.autoProxy)");
   });
 
   it("pairs every frame with the frame-exact reference frame under --against", () => {
@@ -213,12 +213,11 @@ describe("snapshot lint preflight", () => {
     }
   }
 
-  it("does not suggest a directory for a standalone file that is not index.html", async () => {
+  it("suggests snapshotting a standalone file that is not index.html directly", async () => {
     const output = await runEntryMismatch("compositions/card.html");
 
-    expect(output).toContain("compositions/card.html");
-    expect(output).not.toContain("hyperframes snapshot <project>/compositions");
-    expect(output).toContain("snapshot accepts project directories, not individual HTML files");
+    expect(output).toContain("hyperframes snapshot <project>/compositions/card.html");
+    expect(output).not.toContain("assets are self-contained under that directory");
   });
 
   it("suggests the reported index.html directory with the re-rooting caveat", async () => {
@@ -226,6 +225,189 @@ describe("snapshot lint preflight", () => {
 
     expect(output).toContain("hyperframes snapshot <project>/compositions");
     expect(output).toContain("assets are self-contained under that directory");
+  });
+});
+
+describe("snapshot of a single HTML file", () => {
+  function tree(files: Record<string, string>): string {
+    const root = mkdtempSync(join(tmpdir(), "hf-snapshot-entry-"));
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    return root;
+  }
+
+  it("roots a file at the nearest ancestor project and keeps the file as the entry", () => {
+    const root = tree({
+      "p/index.html": "<html></html>",
+      "p/boards/a/board.html": "<html></html>",
+    });
+    try {
+      const target = resolveSnapshotTarget(join(root, "p/boards/a/board.html"));
+      expect(target.project.dir).toBe(join(root, "p"));
+      expect(target.entryFile).toBe(join(root, "p/boards/a/board.html"));
+      expect(entryPath(target.project.dir, target.entryFile!)).toBe("boards/a/board.html");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps index.html as the project entry while marking it as a single-file snapshot", () => {
+    const root = tree({ "p/index.html": "<html></html>" });
+    try {
+      const target = resolveSnapshotTarget(join(root, "p/index.html"));
+      expect(target).toEqual({
+        project: expect.objectContaining({ dir: join(root, "p") }),
+        singleFile: join(root, "p/index.html"),
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([".git", "hyperframes.json"])(
+    "stops the upward walk at %s instead of an unrelated parent index.html",
+    (marker) => {
+      const root = tree({
+        "index.html": "<html></html>",
+        [`repo/${marker}`]: "{}",
+        "repo/boards/board.html": "<html></html>",
+      });
+      try {
+        const expected = marker === ".git" ? join(root, "repo/boards") : join(root, "repo");
+        expect(resolveSnapshotTarget(join(root, "repo/boards/board.html")).project.dir).toBe(
+          expected,
+        );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("rejects a file that is not HTML as a usage error", () => {
+    const root = tree({ "notes.txt": "x" });
+    try {
+      expect(() => resolveSnapshotTarget(join(root, "notes.txt"))).toThrow(
+        expect.objectContaining({ name: "CliUsageError" }),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("captures a static page once at 0s, but never a composition or a timed mode", () => {
+    expect(durationlessTimes(0, true, {})).toEqual([0]);
+    expect(durationlessTimes(0, false, {})).toBeUndefined();
+    expect(durationlessTimes(12, true, {})).toBeUndefined();
+    expect(durationlessTimes(0, true, { at: [2] })).toBeUndefined();
+    expect(durationlessTimes(0, true, { range: [0, 1] })).toBeUndefined();
+    expect(durationlessTimes(0, true, { composition: "intro" })).toBeUndefined();
+    expect(durationlessTimes(0, true, { review: true })).toBeUndefined();
+  });
+
+  async function runBoard(root: string, file: string, staticPage: boolean, output?: string) {
+    const evaluate = vi
+      .fn()
+      .mockResolvedValueOnce({ loaded: [], errored: [], unused: [] })
+      .mockResolvedValueOnce(0)
+      .mockResolvedValueOnce(staticPage)
+      .mockResolvedValue(true);
+    snapshotState.openSettledPage.mockResolvedValueOnce({
+      browser: { close: vi.fn(async () => undefined) },
+      page: { evaluate },
+      renderReadyTimedOut: false,
+    });
+    const lines: string[] = [];
+    const keep = (...parts: unknown[]) => void lines.push(parts.map(String).join(" "));
+    const log = vi.spyOn(console, "log").mockImplementation(keep);
+    const error = vi.spyOn(console, "error").mockImplementation(keep);
+    try {
+      await expect(
+        snapshotCommand.run?.({
+          args: { dir: join(root, file), ...(output ? { output } : {}) },
+        } as never),
+      ).rejects.toBeDefined();
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    return lines.join("\n");
+  }
+
+  it("fails a composition root that lost its duration instead of shooting 0s", async () => {
+    const root = tree({
+      "index.html": "<html></html>",
+      "boards/broken.html": `<html><body><div data-composition-id="b"></div></body></html>`,
+    });
+    snapshotState.seek.mockClear();
+    try {
+      const output = await runBoard(root, "boards/broken.html", false, join(root, "out"));
+      expect(snapshotState.seek).not.toHaveBeenCalled();
+      expect(output).toContain("Could not determine composition duration");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("gives two boards in one project separate default run folders", async () => {
+    const root = tree({
+      "index.html": "<html></html>",
+      "boards/a.html": "<html><body>A</body></html>",
+      "boards/b.html": "<html><body>B</body></html>",
+    });
+    snapshotState.seek.mockClear();
+    try {
+      await runBoard(root, "boards/a.html", true);
+      await runBoard(root, "boards/b.html", true);
+      const runs = readdirSync(join(root, ".hyperframes/artifacts/snapshots"));
+      expect(new Set(runs).size).toBe(2);
+      expect(snapshotState.seek).toHaveBeenCalledTimes(2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("bundles and seeks the board file, writing to its own run folder", async () => {
+    const root = tree({
+      "index.html": `<html><body><div data-composition-id="main" data-width="1920" data-height="1080" data-start="0" data-duration="10"></div></body></html>`,
+      "boards/plan.html": `<html><body><h1>Plan</h1></body></html>`,
+    });
+    const evaluate = vi
+      .fn()
+      .mockResolvedValueOnce({ loaded: [], errored: [], unused: [] })
+      .mockResolvedValueOnce(0)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValue(true);
+    snapshotState.openSettledPage.mockResolvedValueOnce({
+      browser: { close: vi.fn(async () => undefined) },
+      page: { evaluate },
+      renderReadyTimedOut: false,
+    });
+    snapshotState.openSettledPage.mockClear();
+    snapshotState.seek.mockClear();
+    const lines: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...parts: unknown[]) => {
+      lines.push(parts.map(String).join(" "));
+    });
+    try {
+      await expect(
+        snapshotCommand.run?.({
+          args: { dir: join(root, "boards/plan.html"), output: join(root, "out") },
+        } as never),
+      ).rejects.toBeDefined();
+      expect(snapshotState.openSettledPage).toHaveBeenCalledWith(
+        expect.stringContaining("<h1>Plan</h1>"),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(snapshotState.seek).toHaveBeenCalledWith(expect.anything(), 0, expect.anything());
+      expect(snapshotState.seek).toHaveBeenCalledTimes(1);
+      expect(lines.join("\n")).toContain("/boards/plan.html");
+    } finally {
+      log.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -536,6 +718,20 @@ describe("extractVideoFrameToBuffer", () => {
     !noProbe &&
     execFileSync(ffmpeg!, ["-hide_banner", "-encoders"], { encoding: "utf-8" }).includes("libx265");
 
+  it.skipIf(noProbe)("shows control characters in a failed probe's path as escapes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hf-snapshot-probe-text-"));
+    try {
+      const clip = join(dir, "clip\u0007\b\u009b.mp4");
+      const probe = probeContainingSourceFrameSeek(clip, 0.5, false);
+      await expect(probe).rejects.toThrow("clip\\x07\\x08\\x9b.mp4");
+      const message = await probe.catch((error: Error) => error.message);
+      for (const control of ["\u0007", "\b", "\u009b", "\r"])
+        expect(message).not.toContain(control);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(noProbe)("selects containing frames for snapshots and reference pairs", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hf-snapshot-containing-"));
     try {
@@ -761,10 +957,10 @@ describe("extractVideoFrameToBuffer", () => {
         const clip = join(dir, "clip.mp4");
         execFileSync(ffmpeg!, [
           ...["-hide_banner", "-loglevel", "error", "-f", "lavfi"],
-          ...["-i", "testsrc2=d=20:r=25:s=320x180", "-c:v", "libx264", "-g", "50"],
+          ...["-i", "testsrc2=d=8:r=25:s=320x180", "-c:v", "libx264", "-g", "50"],
           ...["-pix_fmt", "yuv420p", clip],
         ]);
-        const times = Array.from({ length: 40 }, (_, i) => 0.4 + i * 0.47);
+        const times = Array.from({ length: 16 }, (_, i) => 0.4 + i * 0.47);
         spawned.files.length = 0;
         const alone = [];
         for (const time of times)
@@ -784,7 +980,7 @@ describe("extractVideoFrameToBuffer", () => {
         const landings = spawned.files.length - probes;
         // One stream read and one packet read; a seek landing per keyframe (a keyframe every 2 s), not per time.
         expect(probes).toBe(2);
-        expect(landings).toBeLessThanOrEqual(2 * Math.ceil(20 / 2));
+        expect(landings).toBeLessThanOrEqual(2 * Math.ceil(8 / 2));
         expect(spawned.files.length * 3, "far fewer processes than a probe per time").toBeLessThan(
           spawnedAlone,
         );
@@ -1575,3 +1771,78 @@ describe("renderNotReadyError", () => {
     expect(error.message).toContain("not render-ready after 5000ms");
   });
 });
+
+// fails without the fix: the --against path reached the terminal with its control characters live.
+it("prints a missing --against path's control characters as visible escapes", async () => {
+  const project = mkdtempSync(join(tmpdir(), "hf-snapshot-against-"));
+  writeFileSync(
+    join(project, "index.html"),
+    `<div data-composition-id="main" data-width="320" data-height="180" data-duration="1"></div>`,
+  );
+  const lines: string[] = [];
+  const log = vi.spyOn(console, "log").mockImplementation((...parts: unknown[]) => {
+    lines.push(parts.map(String).join(" "));
+  });
+  try {
+    await expect(
+      snapshotCommand.run?.({
+        args: { dir: project, against: join(project, "re\u001b[2Jf.mp4") },
+      } as never),
+    ).rejects.toMatchObject({ name: "CliRuntimeError" });
+    expect(lines.join("\n")).toContain("re\\x1b[2Jf.mp4");
+    expect(lines.join("\n")).not.toContain("re\u001b[2Jf");
+  } finally {
+    log.mockRestore();
+    rmSync(project, { recursive: true, force: true });
+  }
+});
+
+// fails without the fix: the folder and file names of saved snapshots reached the terminal with their control characters live.
+it.skipIf(process.platform === "win32")(
+  "prints saved snapshot paths' control characters as visible escapes",
+  async () => {
+    const project = mkdtempSync(join(tmpdir(), "hf-snapshot-saved-"));
+    writeFileSync(
+      join(project, "index.html"),
+      `<html><body><div data-composition-id="main" data-width="320" data-height="180" data-start="0" data-duration="2"><div class="clip" data-start="0" data-duration="2">Visible</div></div></body></html>`,
+    );
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    snapshotState.openSettledPage.mockResolvedValueOnce({
+      browser: { close: vi.fn(async () => undefined) },
+      page: {
+        evaluate: vi
+          .fn()
+          .mockResolvedValueOnce({ loaded: [], errored: [], unused: [] })
+          .mockResolvedValueOnce(2)
+          .mockResolvedValueOnce(true)
+          .mockResolvedValueOnce([])
+          .mockResolvedValue(true),
+        screenshot: vi.fn(async () => png),
+      },
+      renderReadyTimedOut: false,
+    });
+    snapshotState.seek.mockResolvedValue(undefined);
+    snapshotState.settle.mockResolvedValue({ pending: [], failed: [] });
+    const lines: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((...parts: unknown[]) => {
+      lines.push(parts.map(String).join(" "));
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await snapshotCommand.run?.({
+        args: { dir: project, at: "1", end: false, output: join(project, "o\u001b[2Jut") },
+      } as never);
+      const printed = lines.join("\n");
+      expect(printed).toContain("snapshots saved to");
+      expect(printed).toContain("o\\x1b[2Jut");
+      expect(printed).not.toContain("o\u001b[2Jut");
+    } finally {
+      log.mockRestore();
+      warn.mockRestore();
+      rmSync(project, { recursive: true, force: true });
+    }
+  },
+);

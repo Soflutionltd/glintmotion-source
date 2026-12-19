@@ -2,6 +2,11 @@ import type { TimelineRequest } from "../../core/src/runtime/timelineInspection"
 import { withHyperframesBrowserMarker } from "../../core/src/browserMarker";
 import { buildChromeLaunchEnv } from "../../core/src/chromeEnv";
 import {
+  chromeSandboxArgs,
+  chromeSandboxEnabled,
+  launchWithChromeSandboxFallback,
+} from "../../core/src/chromeSandbox";
+import {
   inspectComponents,
   inspectElementMap,
   inspectTimeline,
@@ -30,7 +35,15 @@ import {
   bundleToSingleHtml,
   type BundleScriptProvenance,
 } from "../../core/src/compiler/htmlBundler";
-import { closeServer, isLoopbackHost, servableProjectFile } from "./pageServer";
+import {
+  closeServer,
+  fromAnotherSite,
+  isOwnPageHost,
+  NO_FRAMING_HEADERS,
+  servableProjectFile,
+} from "./pageServer";
+import { serviceWorkerScriptFetch } from "../../core/src/studioPreviewMark";
+import { markForAnotherSite } from "../../core/src/compiler/htmlDocument";
 import { Sources, fingerprint } from "./sources";
 import type { InspectRequest, Snippet } from "./types";
 import { foreignWritablePath, trustedCacheRoot } from "../../core/src/cacheDir";
@@ -70,6 +83,39 @@ async function releaseEach(steps: ReadonlyArray<() => unknown>): Promise<void> {
       continue;
     }
   }
+}
+
+export function inspectorChromeArgs(
+  proxyArgs: readonly string[],
+  sandbox = chromeSandboxEnabled(),
+): string[] {
+  return [
+    ...chromeSandboxArgs(sandbox),
+    "--disable-dev-shm-usage",
+    "--enable-webgl",
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    ...proxyArgs,
+  ];
+}
+
+export function launchInspectorChrome(options: {
+  executablePath: string;
+  userDataDir: string;
+  proxyArgs: readonly string[];
+  sandbox?: boolean;
+}): Promise<Browser> {
+  return launchWithChromeSandboxFallback(
+    inspectorChromeArgs(options.proxyArgs, options.sandbox),
+    (args) =>
+      puppeteer.launch({
+        executablePath: options.executablePath,
+        env: buildChromeLaunchEnv(),
+        headless: true,
+        userDataDir: options.userDataDir,
+        args: withHyperframesBrowserMarker(args),
+      }),
+  );
 }
 
 export interface InspectorOptions {
@@ -148,18 +194,10 @@ export class Inspector {
       const started = await startCaptureProxy();
       proxy = started;
       profile = await createPublicOnlyProfile("hf-inspect-profile-");
-      const browser = await puppeteer.launch({
+      const browser = await launchInspectorChrome({
         executablePath: this.options.executablePath ?? chromePath(),
-        env: buildChromeLaunchEnv(),
-        headless: true,
         userDataDir: profile,
-        args: withHyperframesBrowserMarker([
-          "--disable-dev-shm-usage",
-          "--enable-webgl",
-          "--use-gl=angle",
-          "--use-angle=swiftshader",
-          ...browserProxyArgs(started.url, `127.0.0.1:${address.port}`),
-        ]),
+        proxyArgs: browserProxyArgs(started.url, `127.0.0.1:${address.port}`),
       });
       this.stats.browserStarts++;
       this.host = { browser, server, port: address.port, proxy: started, profile };
@@ -200,18 +238,25 @@ export class Inspector {
     });
     if (fingerprint(this.project) !== digest)
       throw new Error("source_changed_during_load: retry against a stable project");
+    const servedHtml = markForAnotherSite(
+      html.replace(
+        'data-hyperframes-preview-runtime="1" src=""',
+        'data-hyperframes-preview-runtime="1" src="/__hf-runtime.js"',
+      ),
+    );
     const serve: PageHandler = (req, res) => {
-      if (!isLoopbackHost(req.headers.host)) return void res.writeHead(403).end();
+      if (!this.host || !isOwnPageHost(req.headers.host, this.host.port))
+        return void res.writeHead(403).end();
+      const { "service-worker": serviceWorker, "sec-fetch-dest": fetchDest } = req.headers;
+      if (serviceWorkerScriptFetch({ serviceWorker, fetchDest }))
+        return void res.writeHead(403).end();
+      if (fromAnotherSite(req.headers["sec-fetch-site"])) return void res.writeHead(403).end();
+      for (const [name, value] of Object.entries(NO_FRAMING_HEADERS)) res.setHeader(name, value);
       try {
         const path = decodeURIComponent(new URL(req.url ?? "/", "http://localhost").pathname);
         if (path === "/" || path === "/index.html") {
           res.setHeader("Content-Type", "text/html");
-          res.end(
-            html.replace(
-              'data-hyperframes-preview-runtime="1" src=""',
-              'data-hyperframes-preview-runtime="1" src="/__hf-runtime.js"',
-            ),
-          );
+          res.end(servedHtml);
           return;
         }
         if (path === "/__hf-runtime.js") {

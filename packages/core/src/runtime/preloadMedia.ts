@@ -10,16 +10,44 @@ import {
 import { createRuntimeStartTimeResolver } from "./startResolver";
 import { readMediaRenderId } from "./renderFrameSibling";
 import { defersMedia } from "./timedClipHide";
-import { capturePageIn, inPlayerFrame } from "../studioPreviewMark";
+import { capturePageIn, inPlayerFrame, servedToStudio } from "../studioPreviewMark";
 import { swallow } from "./diagnostics";
-import { isWebKit, mediaElementTime } from "./mediaClock";
+import { runtimeLoad } from "./runtimeLoad";
+import { isChromium, isWebKit, mediaElementTime } from "./mediaClock";
+import { setRuntimePreload } from "./runtimeAttributes";
 
 const MEDIA_EDGE_SECONDS = 0.1;
 
 type PreloadableMedia = Pick<
   HTMLMediaElement,
-  "id" | "tagName" | "getAttribute" | "preload" | "readyState" | "networkState" | "load"
+  | "id"
+  | "tagName"
+  | "getAttribute"
+  | "querySelectorAll"
+  | "preload"
+  | "readyState"
+  | "networkState"
+  | "error"
+  | "load"
 >;
+
+type Loaded = { list: string; preload: "auto" | "metadata" };
+const loadedFor = new WeakMap<object, Loaded>();
+const sourceList = (media: PreloadableMedia) =>
+  [
+    media.getAttribute("src"),
+    ...[...media.querySelectorAll("source")].map((el) => el.getAttribute("src")),
+  ].join(" ");
+
+function loadOncePerList(media: PreloadableMedia, preload: Loaded["preload"]): void {
+  const list = sourceList(media);
+  const last = loadedFor.get(media);
+  const ended = media.error !== null || media.networkState === 3;
+  const covered = last?.list === list && (last.preload === "auto" || preload === "metadata");
+  if (covered && !ended) return;
+  loadedFor.set(media, { list, preload });
+  runtimeLoad(media);
+}
 
 export function isRenderFrameVideo(
   media: Pick<Element, "getAttribute" | "id" | "tagName">,
@@ -31,10 +59,17 @@ export function isRenderFrameVideo(
 
 export function preloadMedia(media: PreloadableMedia): void {
   if (isRenderFrameVideo(media)) return;
-  if (media.preload !== "auto") media.preload = "auto";
+  if (media.preload !== "auto") setRuntimePreload(media, "auto");
   // load() resets an in-flight video fetch, discarding its selected resource and buffered data.
   const videoAlreadyLoading = media.tagName === "VIDEO" && media.networkState === 2;
-  if (media.readyState < 3 && !videoAlreadyLoading) media.load();
+  if (media.readyState < 3 && !videoAlreadyLoading) loadOncePerList(media, "auto");
+}
+
+export function prefetchMedia(media: PreloadableMedia): void {
+  if (!isChromium()) return preloadMedia(media);
+  if (isRenderFrameVideo(media)) return;
+  if (media.preload !== "metadata") setRuntimePreload(media, "metadata");
+  if (media.readyState === 0 && media.networkState !== 2) loadOncePerList(media, "metadata");
 }
 
 const pendingPlaybackStart = new WeakMap<HTMLMediaElement, () => void>();
@@ -45,7 +80,7 @@ function cancelPlaybackStart(media: HTMLMediaElement): void {
 
 export function prepareUpcomingMedia(media: HTMLMediaElement, isUpcoming: () => boolean): void {
   cancelPlaybackStart(media);
-  if ((media.tagName !== "VIDEO" && !isWebKit()) || isRenderFrameVideo(media)) return;
+  if (isRenderFrameVideo(media)) return;
   const prepare = () => {
     if (!media.isConnected || !media.paused || media.seeking || !isUpcoming()) return;
     const start = readMediaStart(media);
@@ -79,9 +114,10 @@ export function prepareUpcomingMedia(media: HTMLMediaElement, isUpcoming: () => 
 /** Ends a fetch in flight for good, which preload none alone does not. */
 export function stopMediaDownload(media: HTMLMediaElement): void {
   cancelPlaybackStart(media);
+  loadedFor.delete(media);
   for (const source of media.querySelectorAll("source")) source.remove();
   media.removeAttribute("src");
-  media.load();
+  runtimeLoad(media);
 }
 
 function wholeFileBuffered(media: HTMLMediaElement): boolean {
@@ -99,8 +135,30 @@ export function releaseMedia(media: HTMLMediaElement, whenBuffered = false): voi
   if (media.querySelector("source") || (!whenBuffered && wholeFileBuffered(media))) return;
   if (holdsWhenIdle(media)) return holdUntilDue(media);
   const src = media.getAttribute("src");
-  stopMediaDownload(media);
-  if (src !== null) media.setAttribute("src", src);
+  if (src === null || servedToStudio(document)) {
+    stopMediaDownload(media);
+    if (src !== null) media.setAttribute("src", src);
+    return;
+  }
+  cancelPlaybackStart(media);
+  loadedFor.delete(media);
+  media.removeAttribute("src");
+  media.setAttribute("src", src);
+}
+
+const COMPOSITION_HOST = "[data-composition-src], [data-composition-id], [data-composition-file]";
+
+export function silentVideoSection(element: Element): Element | null {
+  if (isWebKit()) return null;
+  if (element.localName !== "video" || !element.hasAttribute("muted")) return null;
+  if (!element.hasAttribute("data-hf-auto-start") || element.getAttribute("data-start") !== "0")
+    return null;
+  const section = element.parentElement?.closest(`[data-start], ${COMPOSITION_HOST}`);
+  return section &&
+    !section.matches(COMPOSITION_HOST) &&
+    (parseStrictFiniteTimingNumber(section.getAttribute("data-duration")) ?? 0) > 0
+    ? section
+    : null;
 }
 
 export function lengthIsAuthored(media: Element): boolean {
@@ -205,6 +263,14 @@ function openLongSourceAtInPoint(
   });
 }
 
+function waitsForSection(el: Element): boolean {
+  return servedToStudio(document) && silentVideoSection(el) !== null;
+}
+
+function canDeferMedia(el: Element, section: boolean): boolean {
+  return section || lengthIsAuthored(el) || capturePageIn(document);
+}
+
 type DeferralWindow = Window & { __hfMediaDeferral?: MutationObserver };
 
 /** Preview only: later clips parse at preload none, as Chromium ignores a none set mid-fetch.
@@ -216,12 +282,13 @@ export function deferMediaUntilDue(): void {
   if (!defersMedia()) return;
   const defer = (el: Element, startInFilm: (el: Element) => number, parsedEarly = false) => {
     const start = parseStrictFiniteTimingNumber(el.getAttribute("data-start"));
-    if (start == null || (!lengthIsAuthored(el) && !capturePageIn(document))) return;
+    const section = waitsForSection(el);
+    if (start == null || !canDeferMedia(el, section)) return;
     const media = el as HTMLMediaElement;
     const authoredPreload = media.preload;
-    const later = startInFilm(el) > 0;
-    if (later) media.preload = "none";
-    const restore = () => (media.preload = authoredPreload);
+    const later = section || startInFilm(el) > 0;
+    if (later) setRuntimePreload(media, "none");
+    const restore = () => setRuntimePreload(media, authoredPreload);
     openLongSourceAtInPoint(media, later, restore, later && parsedEarly ? restore : undefined);
   };
   win.__hfMediaDeferral = new MutationObserver((records) => {

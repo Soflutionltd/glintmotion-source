@@ -28,11 +28,13 @@ import { runCommand } from "citty";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { consumeCommandResult } from "../utils/commandResult.js";
-import { historyDeps, withOwner, withReader } from "../utils/historyOwner.js";
+import { historyDeps, withOwner, withReader, writeTurn, type Turn } from "../utils/historyOwner.js";
 import historyCommand from "./history.js";
 
 /** History's clock, a day ahead of the file system's, so each write is dated by the mtime it is stamped with. */
 const clock = { at: 0 };
+/** Child CLIs wait for the held history past the 5 s default: a busy machine can start the second one later. */
+const PATIENT_OWNER = resolve(fileURLToPath(import.meta.url), "..", "historyOwnerWait.fixture.ts");
 const advance = (ms: number) => void (clock.at += ms);
 
 const tracked = vi.hoisted(() => [] as Array<{ action: string; via: string }>);
@@ -48,6 +50,23 @@ function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+/** Where this machine's history keeps each agent's last turn for the project in `dir`. */
+function keptLastTurns(dir: string): string {
+  const id = readFileSync(join(dir, ".hyperframes", "history-id"), "utf-8").trim();
+  return join(historyDeps.historyRoot, id, "cli-last-turns.json");
+}
+
+/** The drive stamps the turn marker by the same clock as the project's files: here, the test's. */
+function stampTurnMarker(dir: string) {
+  const marker = join(dir, ".hyperframes", "history-turn.json");
+  if (!existsSync(marker)) return;
+  const id = readFileSync(join(dir, ".hyperframes", "history-id"), "utf-8").trim();
+  const kept = join(historyDeps.historyRoot, id, "cli-turn.json");
+  if (!existsSync(kept)) return;
+  const { writtenAt } = JSON.parse(readFileSync(kept, "utf-8")) as { writtenAt?: number };
+  if (writtenAt) utimesSync(marker, writtenAt / 1000, writtenAt / 1000);
 }
 
 /** A project of index.html "A" and notes.html "N", its history kept in a temp root, no preview running. */
@@ -72,6 +91,7 @@ function project() {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await runCommand(historyCommand, { rawArgs: [...args, "--dir", dir] });
+      stampTurnMarker(dir);
       const out = log.mock.calls.map((call) => call.join(" ")).join("\n");
       const err = error.mock.calls.map((call) => call.join(" ")).join("\n");
       return { out, err, code: consumeCommandResult().exitCode };
@@ -146,14 +166,24 @@ describe.each(["direct", "preview"])("hyperframes history (%s)", (mode) => {
     const p = project();
     await p.hf(); // the first open records the baseline
     const held = mode === "preview" ? await preview(p.dir) : null;
-    /** A person's edit, taken in as preview's file watcher would. */
+    /** A person's edit, taken in as preview's file watcher would; resolves when history records it. */
     async function personWrites(path: string, text: string) {
       p.write(path, text);
       if (!held) return;
+      const recorded = new Promise<void>((done) => {
+        const stop = held.onEntry((entry) => {
+          if (entry.files.some((file) => file.path === path)) done(stop());
+        });
+      });
       held.noteChange(path);
-      await vi.waitFor(() => expect(held.list().at(-1)?.files[0]?.path).toBe(path));
+      await recorded;
     }
-    return { ...p, personWrites };
+    /** Preview takes in an agent's write when its watcher reports it, as a scan does here. */
+    const agentWrites = async (path: string, text: string) => {
+      p.write(path, text);
+      await held?.claim({ kind: "person", name: "You" }, "scan", []);
+    };
+    return { ...p, personWrites, agentWrites };
   }
 
   it("refuses an empty start restore with exit 2 and leaves files intact", async () => {
@@ -203,10 +233,10 @@ describe.each(["direct", "preview"])("hyperframes history (%s)", (mode) => {
   });
 
   it("a turn left open ends after the idle limit: a person's later edit stays theirs through undo of the turn", async () => {
-    const { write, hf, personWrites, files } = await setup();
+    const { agentWrites, hf, personWrites, files } = await setup();
     historyDeps.turnIdleMs = 300;
     await hf("begin", "--who", "claude", "--label", "Retitle");
-    write("index.html", "A2");
+    await agentWrites("index.html", "A2");
     advance(600);
     await personWrites("notes.html", "N2");
 
@@ -375,8 +405,10 @@ describe("hyperframes history, one owner", () => {
       label: "Retitle",
       startedAt: 1,
       lastWriteAt: clock.at,
-    };
-    writeFileSync(join(dir, ".hyperframes", "history-turn.json"), JSON.stringify(turn));
+      parts: [],
+    } satisfies Turn;
+    await writeTurn(dir, turn);
+    stampTurnMarker(dir);
     write("index.html", "A2");
 
     expect((await json("end")).entry).toMatchObject({
@@ -488,8 +520,8 @@ describe("hyperframes history, one owner", () => {
     await hf();
     const who = { kind: "agent", name: "claude" };
     const id = "7f3c2a1e-0b4d-4c8e-9a6f-2d1b3c4e5f61";
-    const marker = { via: "direct", id, who, label: "Retitle", startedAt: 1 };
-    writeFileSync(join(dir, ".hyperframes", "history-turn.json"), JSON.stringify(marker));
+    const marker = { via: "direct", id, who, label: "Retitle", startedAt: 1, parts: [] };
+    await writeTurn(dir, marker as unknown as Turn);
     write("index.html", "A2");
 
     expect((await json()).entries[0]).toMatchObject({ who: { kind: "outside" } });
@@ -511,7 +543,7 @@ describe("hyperframes history, one owner", () => {
     });
     write("index.html", "A2");
     const cli = resolve(fileURLToPath(import.meta.url), "..", "..", "cli.ts");
-    const child = spawn("bun", ["run", cli, "history", "--dir", dir], {
+    const child = spawn("bun", ["run", "--preload", PATIENT_OWNER, cli, "history", "--dir", dir], {
       env: {
         ...process.env,
         HOME: home,
@@ -545,6 +577,125 @@ describe("hyperframes history, one owner", () => {
 });
 
 describe("hyperframes history, refusals", () => {
+  // fails without the fix: a turn marker and last-turn map the folder came with were believed, so a person's edit was
+  // filed under the author they named, and `undo --who` reverted the entries the map listed.
+  it("believes no turn marker or last-turn map the project folder came with", async () => {
+    const { dir, read, write, hf, json } = project();
+    await hf();
+    const records = join(dir, ".hyperframes");
+    const who = { kind: "agent", name: "claude" };
+    const id = "7f3c2a1e-0b4d-4c8e-9a6f-2d1b3c4e5f62";
+    const shipped = { via: "direct", id, who, label: "Retitle", startedAt: 1, parts: [] };
+    const marker = { ...shipped, lastWriteAt: clock.at + 86_400_000 };
+    writeFileSync(join(records, "history-turn.json"), JSON.stringify(marker));
+    write("index.html", "A2");
+
+    const [edit] = (await json()).entries;
+    expect(edit).toMatchObject({ who: { kind: "outside" } });
+    writeFileSync(join(records, "history-turns.json"), JSON.stringify({ claude: [edit.id] }));
+    const undo = await hf("undo", "--who", "claude");
+    expect([undo.code, undo.err]).toEqual([
+      2,
+      "claude's last turn is not known on this machine; undo an entry by its id",
+    ]);
+    expect(read("index.html")).toBe("A2");
+  });
+
+  it("undo --who reverts nothing while the last-turn map is one an older CLI wrote", async () => {
+    const { dir, read, hf, turn } = project();
+    await hf();
+    await turn("claude", "Retitle", "index.html", "A2");
+    await turn("claude", "Renote", "notes.html", "N2");
+    expect((await hf("undo", "--who", "claude")).code).toBe(0);
+    const kept = keptLastTurns(dir);
+    const { turns } = JSON.parse(readFileSync(kept, "utf-8")) as { turns: object };
+    rmSync(kept);
+    writeFileSync(join(dir, ".hyperframes", "history-turns.json"), JSON.stringify(turns));
+    await turn("bob", "Retitle again", "index.html", "A3");
+    expect((await hf("undo", "--who", "bob")).code).toBe(0);
+
+    const again = await hf("undo", "--who", "claude");
+    expect([again.code, again.err]).toEqual([
+      2,
+      "claude's last turn is not known on this machine; undo an entry by its id",
+    ]);
+    expect([read("index.html"), read("notes.html")]).toEqual(["A2", "N"]);
+  });
+
+  it("undo --who of an agent that never ended a turn here looks for its newest entry, before and after another's turn", async () => {
+    const { hf, turn } = project();
+    await hf();
+    const before = await hf("undo", "--who", "bob");
+    expect([before.code, before.err]).toEqual([2, "bob has no entry still in effect"]);
+    await turn("claude", "Retitle", "index.html", "A2");
+
+    const after = await hf("undo", "--who", "bob");
+    expect([after.code, after.err]).toEqual([2, "bob has no entry still in effect"]);
+  });
+
+  it("undo --who reverts nothing while the kept last-turn map cannot be read", async () => {
+    const { dir, read, hf, turn } = project();
+    await hf();
+    await turn("claude", "Retitle", "index.html", "A2");
+    await turn("claude", "Renote", "notes.html", "N2");
+    expect((await hf("undo", "--who", "claude")).code).toBe(0);
+    writeFileSync(keptLastTurns(dir), "{");
+
+    const again = await hf("undo", "--who", "claude");
+    expect([again.code, again.err]).toEqual([
+      2,
+      "claude's last turn is not known on this machine; undo an entry by its id",
+    ]);
+    expect([read("index.html"), read("notes.html")]).toEqual(["A2", "N"]);
+  });
+
+  it("undo --who reverts nothing while the last-turn map cannot be read", async () => {
+    const { dir, read, hf, turn } = project();
+    await hf();
+    await turn("claude", "Retitle", "index.html", "A2");
+    await turn("claude", "Renote", "notes.html", "N2");
+    expect((await hf("undo", "--who", "claude")).code).toBe(0);
+    rmSync(keptLastTurns(dir));
+    writeFileSync(join(dir, ".hyperframes", "history-turns.json"), "");
+    await turn("bob", "Retitle again", "index.html", "A3");
+
+    const again = await hf("undo", "--who", "claude");
+    expect([again.code, again.err]).toEqual([
+      2,
+      "claude's last turn is not known on this machine; undo an entry by its id",
+    ]);
+    expect([read("index.html"), read("notes.html")]).toEqual(["A3", "N"]);
+  });
+
+  it("a begin whose project marker cannot be written keeps no turn", async () => {
+    const { dir, write, hf, json } = project();
+    await hf();
+    mkdirSync(join(dir, ".hyperframes", "history-turn.json"));
+
+    expect((await hf("begin", "--who", "claude", "--label", "Retitle")).code).not.toBe(0);
+    write("index.html", "A2");
+    expect((await json()).entries[0]).toMatchObject({ who: { kind: "outside" } });
+  });
+
+  // fails without the fix: a begin that could not keep its marker left the preview's window open, so the person's
+  // later edits went to an agent turn nothing could end.
+  it("a begin that cannot keep its turn marker leaves no turn open in the preview", async () => {
+    const { dir, write, hf } = project();
+    await hf();
+    const held = await preview(dir);
+    const blocked = join(tempDir("hf-history-blocked-"), "file");
+    writeFileSync(blocked, "");
+    historyDeps.historyRoot = join(blocked, "history");
+
+    expect((await hf("begin", "--who", "claude", "--label", "Retitle")).code).not.toBe(0);
+    write("index.html", "A2");
+    await held.checkpoint();
+    expect(held.list().at(-1)).toMatchObject({
+      who: { kind: "outside" },
+      files: [{ path: "index.html" }],
+    });
+  });
+
   it("undo --who refuses once the agent's newest entry is already undone", async () => {
     const { read, hf, turn } = project();
     await hf();
@@ -658,7 +809,21 @@ describe("hyperframes history, refusals", () => {
     const begin = (who: string) => {
       const child = spawn(
         "bun",
-        ["run", cli, "history", "begin", "--who", who, "--label", who, "--exclusive", "--dir", dir],
+        [
+          "run",
+          "--preload",
+          PATIENT_OWNER,
+          cli,
+          "history",
+          "begin",
+          "--who",
+          who,
+          "--label",
+          who,
+          "--exclusive",
+          "--dir",
+          dir,
+        ],
         {
           env: {
             ...process.env,
@@ -812,6 +977,24 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
       expect(listed.err).toMatch(/could not write this project's history/i);
     });
 
+    // fails without the fix: the refused claim draft (EPERM in a macOS sandbox, EACCES here) is warned on stderr.
+    it("lists a history another app holds quietly when its folder cannot be written", async () => {
+      const { hf, turn } = project();
+      await hf();
+      const entry = await turn("claude", "Retitle", "index.html", "A2");
+      const [id] = readdirSync(historyDeps.historyRoot).filter((name) =>
+        existsSync(join(historyDeps.historyRoot, name, "log.jsonl")),
+      );
+      writeFileSync(join(historyDeps.historyRoot, id!, "owner.pid"), String(process.ppid));
+      lock(0o555);
+      const listed = await hf("--json");
+      expect(listed.code).toBe(0);
+      expect(JSON.parse(listed.out).entries.map((item: { id: string }) => item.id)).toContain(
+        entry.id,
+      );
+      expect(listed.err).not.toMatch(/could not write/i);
+    });
+
     it("lists the history when its log can be read but not appended to", async () => {
       const { hf, write, turn } = project();
       await hf();
@@ -902,3 +1085,21 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     });
   },
 );
+
+// fails without the fix: a refusal reached the terminal with its control characters live.
+it("prints a refusal's control characters as visible escapes", async () => {
+  const { hf } = project();
+  const refused = await hf("--since", "20\u001b[2J26");
+  expect([refused.code, refused.err]).toEqual([2, 'No entry "20\\x1b[2J26" in this history']);
+});
+
+// fails without the fix: a changed file's text reached the terminal with its control characters live.
+it("prints a diff's control characters as visible escapes", async () => {
+  const { hf, turn } = project();
+  await hf("begin", "--who", "claude", "--label", "Start");
+  await hf("end");
+  const entry = await turn("claude", "Retitle", "index.html", "A\u001b[2J2");
+  const diff = (await hf("show", entry.id, "--diff")).out;
+  expect(diff).toContain("+A\\x1b[2J2");
+  expect(diff).not.toContain("\u001b");
+});

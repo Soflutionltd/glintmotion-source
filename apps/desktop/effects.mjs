@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname } from "node:path";
 
 /** The Glintmotion Effects catalog, in the HyperFrames registry format. */
-export const EFFECTS_REGISTRY = "https://raw.githubusercontent.com/Soflutionltd/glintmotion-effects/main";
+export const EFFECTS_REGISTRY =
+  "https://raw.githubusercontent.com/Soflutionltd/glintmotion/main/effects";
 export const EFFECTS_CACHE_HOURS = 24;
 const FETCH_TIMEOUT_MS = 10_000;
 
@@ -73,10 +74,16 @@ export function searchEffects(items, { query, tag, limit = 40 } = {}) {
   return { total: scored.length, items: scored.slice(0, limit).map(({ item }) => item) };
 }
 
-/** Engine args that install `name` from the effects catalog into the project in `cwd`. */
-export function addEffectArgs(name) {
+/** Engine args that install `name` into the project in `cwd`, from this catalog or the engine's own. */
+export function addEffectArgs(name, source = "glintmotion") {
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(String(name ?? ""))) {
     throw new Error("name must be an effect name from glintmotion_effects, e.g. gl-cube.");
   }
-  return ["add", name, "--registry", EFFECTS_REGISTRY, "--json", "--no-clipboard"];
+  return [
+    "add",
+    name,
+    ...(source === "glintmotion" ? ["--registry", EFFECTS_REGISTRY] : []),
+    "--json",
+    "--no-clipboard",
+  ];
 }
